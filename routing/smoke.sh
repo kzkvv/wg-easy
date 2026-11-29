@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 project=wg-routing-test-$$
 scratch=$(mktemp -d)
 export ROUTING_TEST_PASSWORD=$(openssl rand -hex 24)
-dc() { docker compose -p "$project" -f routing/compose.yml "$@"; }
+dc() { docker compose --env-file /dev/null -p "$project" -f routing/compose.yml "$@"; }
 cleanup() {
   if test "$?" -ne 0; then dc logs --tail=45 wg-easy router fixture >&2 || true; fi
   dc down -v --rmi local >/dev/null 2>&1 || true
@@ -13,19 +13,24 @@ cleanup() {
 }
 trap cleanup EXIT
 dc up -d --build
+router_image=$(dc images -q router)
 
 address=$(dc port wg-easy 51821)
 base=http://$address
 for attempt in $(seq 1 40); do
-  if curl -fsS "$base/api/auth/methods" >/dev/null 2>&1; then break; fi
+  if curl -fsS --max-time 2 "$base/api/auth/methods" >/dev/null 2>&1; then break; fi
   sleep 1
 done
 
-test "$(curl -s -o /dev/null -w '%{http_code}' "$base/api/admin/routing")" = 401
-curl -fsS -c "$scratch/session" -H 'Content-Type: application/json' \
+test "$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' "$base/api/admin/routing")" = 401
+curl -fsS --max-time 10 -c "$scratch/session" -H 'Content-Type: application/json' \
   -d "$(jq -nc --arg password "$ROUTING_TEST_PASSWORD" \
   '{username:"routing-admin",password:$password,remember:false}')" "$base/api/auth/password" >/dev/null
-api() { curl -fsS -b "$scratch/session" -H 'Content-Type: application/json' "$@"; }
+api() { curl -fsS --max-time 45 -b "$scratch/session" -H 'Content-Type: application/json' "$@"; }
+http_status() {
+  curl -sS --max-time 10 -b "$scratch/session" -H 'Content-Type: application/json' \
+    -o /dev/null -w '%{http_code}' "$@"
+}
 
 connect_fixture_peer() {
   api "$base/api/client/$2/configuration" > "$scratch/$1.conf"
@@ -124,6 +129,9 @@ assert_exit client-a exception.by 172.29.219.2
 assert_exit client-a deep.suffix.test 172.29.219.2
 assert_exit client-a ip-match.test 172.29.219.3
 test "$(dc exec -T client-a curl -fsS --max-time 6 http://172.29.219.4/)" = 172.29.219.3
+test "$(dc exec -T client-a curl -fsS --max-time 6 http://172.29.219.4:8080/)" = 172.29.219.2
+test "$(printf 'probe\n' | dc exec -T client-a nc -u -w 3 172.29.219.4 80)" = 172.29.219.2
+printf 'TCP port and protocol constraints leave unmatched traffic on NL\n'
 
 # A client can keep using a cached synthetic DNS address when the companion
 # container is replaced. Resolving a different name must not repurpose it.
@@ -193,7 +201,7 @@ apply_policy
 
 # A duplicate peer assignment is rejected and leaves the active policy intact.
 jq --argjson peer "$a" '.groups[1].clients += [$peer]' "$scratch/policy.json" > "$scratch/duplicate.json"
-test "$(curl -sS -b "$scratch/session" -H 'Content-Type: application/json'   -o /dev/null -w '%{http_code}' -X PUT -d @"$scratch/duplicate.json" "$base/api/admin/routing")" = 400
+test "$(http_status -X PUT -d @"$scratch/duplicate.json" "$base/api/admin/routing")" = 400
 assert_exit client-a exception.by 172.29.219.3
 
 # A deleted peer may have its address allocated again before the companion
@@ -327,6 +335,20 @@ jq '.groups[1].clients = []' "$scratch/policy.json" > "$scratch/guest.json"
 mv "$scratch/guest.json" "$scratch/policy.json"
 apply_policy
 
+# The per-client firewall cannot be enabled over intercepting routing rules,
+# and it must also prevent new assignments once the empty policy applies.
+api "$base/api/admin/interface" | jq '.firewallEnabled = true' >"$scratch/firewall.json"
+test "$(http_status -d @"$scratch/firewall.json" "$base/api/admin/interface")" = 409
+mv "$scratch/policy.json" "$scratch/before-firewall.json"
+printf '{"groups":[]}\n' >"$scratch/policy.json"
+apply_policy
+api -d @"$scratch/firewall.json" "$base/api/admin/interface" >/dev/null
+test "$(http_status -X PUT -d @"$scratch/before-firewall.json" "$base/api/admin/routing")" = 409
+jq '.firewallEnabled = false' "$scratch/firewall.json" | api -d @- "$base/api/admin/interface" >/dev/null
+mv "$scratch/before-firewall.json" "$scratch/policy.json"
+apply_policy
+printf 'Firewall and routing assignments reject activation together\n'
+
 dc stop router
 if dc exec -T client-a curl -fsS --max-time 3 http://172.29.219.4/; then
   printf '\nAssigned traffic escaped without the router\n' >&2
@@ -358,4 +380,5 @@ if dc exec -T client-a curl -fsS --max-time 3 http://172.29.219.4/; then
 fi
 printf 'Recreated WireGuard interface preserves the assigned-peer guard\n'
 
+sh routing/test-dual-stack.sh "$router_image"
 printf 'Routing smoke test passed\n'

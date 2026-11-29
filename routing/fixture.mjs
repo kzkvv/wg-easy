@@ -36,8 +36,16 @@ dns.on('message', (query, remote) => {
   );
 });
 dns.bind(53);
-http
-  .createServer((req, res) => {
-    res.end(req.socket.remoteAddress?.replace(/^::ffff:/, '') ?? '');
-  })
-  .listen(80, '0.0.0.0');
+for (const port of [80, 8080]) {
+  http
+    .createServer((req, res) => {
+      res.end(req.socket.remoteAddress?.replace(/^::ffff:/, '') ?? '');
+    })
+    .listen(port, '0.0.0.0');
+}
+
+const udp = dgram.createSocket('udp4');
+udp.on('message', (_message, remote) => {
+  udp.send(remote.address, remote.port, remote.address);
+});
+udp.bind(80);

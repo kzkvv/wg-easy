@@ -14,7 +14,13 @@ Run from the repository root with Docker Compose, curl, jq and OpenSSL:
 The stand uses two WireGuard peers, a second WireGuard tunnel as the BY exit and
 a fixture that reports the source IP it saw. Its admin port binds to a random
 loopback port. The script creates an isolated Compose project and removes its
-containers, data volumes and test credentials on exit.
+containers, data volumes and test credentials on exit. It checks the dual-stack
+listener guard in a separate container without external network access.
+
+To check the author and committer identity of commits before publishing a fork
+PR, run the following from that checkout with the public GitHub login:
+
+    sh routing/check-public-commits.sh '<base>..HEAD' '<login>'
 
 ## WireGuard gateway integration
 
