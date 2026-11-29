@@ -23,6 +23,7 @@ const directory = process.env.WG_ROUTING_DIR;
 const emptyPolicy: RoutingPolicy = { groups: [] };
 let queue: Promise<unknown> = Promise.resolve();
 const pendingPeerChanges = new Set<string>();
+const pendingPeerMarks = new Set<string>();
 
 function serialized<T>(operation: () => Promise<T>) {
   const next = queue.then(operation);
@@ -98,7 +99,7 @@ async function runtimeRequest(policy: RoutingPolicy): Promise<RoutingRequest> {
 
 async function installIngressGuard(
   request: RoutingRequest,
-  keepBlocked: ReadonlySet<string> = pendingPeerChanges
+  includePendingPeers = true
 ) {
   const wg = await Database.interfaces.get();
   if (!/^[a-zA-Z0-9_.-]{1,15}$/.test(wg.name)) {
@@ -114,9 +115,11 @@ async function installIngressGuard(
   ] as const) {
     const family = protocol === 'ip' ? 4 : 6;
     const members = sources.filter((address) => isIP(address) === family);
-    const blocked = [...new Set([...members, ...keepBlocked])].filter(
-      (address) => isIP(address) === family
-    );
+    const blocked = includePendingPeers
+      ? [...new Set([...members, ...pendingPeerChanges])].filter(
+          (address) => isIP(address) === family
+        )
+      : members;
     if (!blocked.length) continue;
     const subnet = asCidr(cidr);
     if (!subnet) throw new Error('Invalid routing client subnet');
@@ -131,11 +134,14 @@ async function installIngressGuard(
         subnet +
         ' drop'
     );
-    if (!members.length) continue;
-    const match = source + '{ ' + members.join(', ') + ' }';
+    const eligible = includePendingPeers
+      ? members.filter((address) => !pendingPeerMarks.has(address))
+      : members;
+    if (!eligible.length) continue;
+    const match = source + '{ ' + eligible.join(', ') + ' }';
     const map = 'peer_marks' + family;
     const addressType = family === 4 ? 'ipv4_addr' : 'ipv6_addr';
-    const entries = members.map(
+    const entries = eligible.map(
       (address) =>
         address + ' : ' + routingPeerMark(request.sourcePeers?.[address])
     );
@@ -177,7 +183,7 @@ async function installIngressGuard(
   }
 }
 
-async function publishPolicy(policy: RoutingPolicy) {
+async function publishPolicy(policy: RoutingPolicy, waitForPeerSync = false) {
   const next = await runtimeRequest(policy);
   if (Buffer.byteLength(JSON.stringify(next) + '\n') > routingRequestMaxBytes) {
     throw createError({
@@ -188,6 +194,18 @@ async function publishPolicy(policy: RoutingPolicy) {
   const previous = routingRequestSchema
     .nullable()
     .parse(await readJson('request.json'));
+  if (waitForPeerSync) {
+    // Keep departed addresses blocked and withhold new marks until
+    // WireGuard actually assigns those addresses to the new peers.
+    for (const group of previous?.groups ?? []) {
+      for (const address of group.sources) pendingPeerChanges.add(address);
+    }
+    for (const [address, peer] of Object.entries(next.sourcePeers ?? {})) {
+      if (previous?.sourcePeers?.[address] !== peer) {
+        pendingPeerMarks.add(address);
+      }
+    }
+  }
   await installIngressGuard(next);
   try {
     await writeJson('request.json', next);
@@ -198,17 +216,15 @@ async function publishPolicy(policy: RoutingPolicy) {
   return next;
 }
 
-export function refreshRoutingPolicy(sync?: () => Promise<void>) {
-  if (!directory) return sync ? sync() : Promise.resolve();
-  return serialized(async () => {
-    // A deleted peer can still use WireGuard until syncconf finishes.
-    if (sync) {
-      const previous = routingRequestSchema
-        .nullable()
-        .parse(await readJson('request.json'));
-      for (const group of previous?.groups ?? []) {
-        for (const address of group.sources) pendingPeerChanges.add(address);
-      }
+export function refreshRoutingPolicy<T>(
+  sync?: () => Promise<void>,
+  update?: () => Promise<T>
+) {
+  const refresh = async () => {
+    const result = await update?.();
+    if (!directory) {
+      await sync?.();
+      return result;
     }
     // Keep stale identifiers from being reactivated if a peer is removed.
     const policy = await loadPolicy();
@@ -221,13 +237,16 @@ export function refreshRoutingPolicy(sync?: () => Promise<void>) {
         clients: group.clients.filter((id) => peers.has(id)),
       })),
     };
-    const next = await publishPolicy(cleaned);
+    const next = await publishPolicy(cleaned, Boolean(sync));
     if (sync) {
       await sync();
-      await installIngressGuard(next, new Set());
+      await installIngressGuard(next, false);
       pendingPeerChanges.clear();
+      pendingPeerMarks.clear();
     }
-  });
+    return result;
+  };
+  return directory ? serialized(refresh) : refresh();
 }
 
 export async function getRoutingPolicy() {

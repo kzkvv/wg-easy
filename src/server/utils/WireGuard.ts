@@ -23,13 +23,15 @@ class WireGuard {
   /**
    * Save and sync config
    */
-  async saveConfig() {
-    const wgInterface = await Database.interfaces.get();
-    await refreshRoutingPolicy(async () => {
+  async saveConfig(): Promise<void>;
+  async saveConfig<T>(update: () => Promise<T>): Promise<T>;
+  async saveConfig<T>(update?: () => Promise<T>) {
+    return refreshRoutingPolicy(async () => {
+      const wgInterface = await Database.interfaces.get();
       await this.#saveWireguardConfig(wgInterface);
       await this.#syncWireguardConfig(wgInterface);
       await this.#applyFirewallRules(wgInterface);
-    });
+    }, update);
   }
 
   /**
@@ -270,7 +272,7 @@ class WireGuard {
 
   async cronJob() {
     const clients = await Database.clients.getAll();
-    let needsSave = false;
+    const expiredClients: ID[] = [];
     // Expires Feature
     for (const client of clients) {
       if (client.enabled !== true) continue;
@@ -278,9 +280,7 @@ class WireGuard {
         client.expiresAt !== null &&
         new Date() > new Date(client.expiresAt)
       ) {
-        WG_DEBUG(`Client ${client.id} expired.`);
-        await Database.clients.toggle(client.id, false);
-        needsSave = true;
+        expiredClients.push(client.id);
       }
     }
     // One Time Link Feature
@@ -295,8 +295,20 @@ class WireGuard {
       }
     }
 
-    if (needsSave) {
-      await this.saveConfig();
+    if (expiredClients.length) {
+      await this.saveConfig(async () => {
+        for (const id of expiredClients) {
+          const client = await Database.clients.get(id);
+          if (
+            client?.enabled &&
+            client.expiresAt !== null &&
+            new Date() > new Date(client.expiresAt)
+          ) {
+            WG_DEBUG(`Client ${id} expired.`);
+            await Database.clients.toggle(id, false);
+          }
+        }
+      });
     }
   }
 }

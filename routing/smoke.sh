@@ -81,7 +81,8 @@ jq -nc --argjson a "$a" --argjson b "$b" '
     {name:"Personal",clients:[$a],defaultExit:"NL",rules:[
       rule("domain";"exception.by";"NL"),
       rule("mask";"*.by";"BY"),
-      rule("ip";"172.29.219.4/32";"BY")
+      rule("suffix";"suffix.test";"NL"),
+      rule("ip";"172.29.219.0/28";"BY")
     ]},
     {name:"Guest",clients:[$b],defaultExit:"NL",rules:[]}
   ]}' > "$scratch/policy.json"
@@ -120,6 +121,8 @@ apply_policy
 assert_exit client-a home.by 172.29.219.3
 assert_exit client-b home.by 172.29.219.2
 assert_exit client-a exception.by 172.29.219.2
+assert_exit client-a deep.suffix.test 172.29.219.2
+assert_exit client-a ip-match.test 172.29.219.3
 test "$(dc exec -T client-a curl -fsS --max-time 6 http://172.29.219.4/)" = 172.29.219.3
 
 # A client can keep using a cached synthetic DNS address when the companion
@@ -145,7 +148,7 @@ mv "$scratch/regex.json" "$scratch/policy.json"
 apply_policy
 assert_exit client-a exception.by 172.29.219.2
 
-jq '.groups[0].rules |= [.[1], .[0], .[2]]' "$scratch/policy.json" > "$scratch/reordered.json"
+jq '.groups[0].rules |= [.[1], .[0], .[2], .[3]]' "$scratch/policy.json" > "$scratch/reordered.json"
 mv "$scratch/reordered.json" "$scratch/policy.json"
 apply_policy
 assert_exit client-a exception.by 172.29.219.3
@@ -164,6 +167,27 @@ for attempt in $(seq 1 10); do
 done
 test "$(dc exec -T client-a curl -fsS --max-time 4 http://172.29.219.4/)" = 172.29.219.3
 printf 'Rejected policy preserves forwarding across router restart\n'
+
+# The router can start before the shared namespace has a WireGuard interface.
+# Retry the last valid policy once the interface is ready, even if the newest
+# request is still rejected.
+dc exec -T wg-easy wg-quick down wg0
+dc restart router
+for attempt in $(seq 1 8); do
+  if dc logs --tail=15 router | grep -q 'Device "wg0" does not exist'; then break; fi
+  sleep 1
+done
+dc logs --tail=15 router | grep -q 'Device "wg0" does not exist'
+dc exec -T wg-easy wg-quick up wg0
+for attempt in $(seq 1 12); do
+  seen=$(dc exec -T client-a curl -fsS --max-time 2 http://172.29.219.4/ 2>/dev/null || true)
+  if test "$seen" = 172.29.219.3; then break; fi
+  test -z "$seen"
+  sleep 1
+done
+test "$seen" = 172.29.219.3
+printf 'Last valid policy recovers after the WireGuard interface appears\n'
+
 cp "$scratch/valid.json" "$scratch/policy.json"
 apply_policy
 
@@ -179,12 +203,12 @@ jq '.groups[1].rules += [{kind:"regex",value:"(?<=a)b",exit:"BY",network:"any",p
   "$scratch/before-reuse.json" > "$scratch/policy.json"
 apply_policy error
 peer_ip() {
-  dc exec -T client-a ip -4 -o address show dev client | awk '{print $4}'
+  dc exec -T "$1" ip -4 -o address show dev client | awk '{print $4}'
 }
-old_ip=$(peer_ip)
-# Hold syncconf just after deletion removes the peer from the persisted policy.
-# The old peer remains connected at this point and must not escape over NL.
-dc exec -T wg-easy sh -ec '
+old_ip=$(peer_ip client-a)
+pause_wireguard_sync() {
+  dc exec -T wg-easy sh -ec '
+  rm -f /tmp/wg-sync-paused /tmp/wg-sync-release
   mv /usr/bin/wg /usr/bin/wg-real
   cat >/usr/bin/wg
   chmod 0755 /usr/bin/wg
@@ -192,30 +216,39 @@ dc exec -T wg-easy sh -ec '
 #!/bin/sh
 if [ "$1" = syncconf ]; then
   touch /tmp/wg-sync-paused
-  for attempt in $(seq 1 14); do
+  for attempt in $(seq 1 30); do
     test -f /tmp/wg-sync-release && break
     sleep 1
   done
 fi
 exec /usr/bin/wg-real "$@"
 WRAPPER
+}
+wait_wireguard_sync() {
+  for attempt in $(seq 1 10); do
+    if dc exec -T wg-easy test -f /tmp/wg-sync-paused; then return; fi
+    sleep 1
+  done
+  return 1
+}
+resume_wireguard_sync() {
+  dc exec -T wg-easy touch /tmp/wg-sync-release
+  wait "$1"
+  dc exec -T wg-easy mv /usr/bin/wg-real /usr/bin/wg
+}
+# The old peer remains connected during deletion and must not escape over NL.
+pause_wireguard_sync
 api -X DELETE "$base/api/client/$a" >/dev/null &
 delete_job=$!
-for attempt in $(seq 1 10); do
-  if dc exec -T wg-easy test -f /tmp/wg-sync-paused; then break; fi
-  sleep 1
-done
-dc exec -T wg-easy test -f /tmp/wg-sync-paused
+wait_wireguard_sync
 seen=$(dc exec -T client-a curl -fsS --max-time 4 http://172.29.219.4/ || true)
-dc exec -T wg-easy touch /tmp/wg-sync-release
-wait "$delete_job"
-dc exec -T wg-easy mv /usr/bin/wg-real /usr/bin/wg
+resume_wireguard_sync "$delete_job"
 test -z "$seen"
 printf 'The departing peer cannot escape to NL during WireGuard sync\n'
 replacement=$(api -d '{"name":"replacement","expiresAt":null}' "$base/api/client" | jq -er .clientId)
 dc exec -T client-a wg-quick down /tmp/client.conf
 connect_fixture_peer client-a "$replacement"
-test "$(peer_ip)" = "$old_ip"
+test "$(peer_ip client-a)" = "$old_ip"
 test "$(dc exec -T client-a curl -fsS --max-time 6 http://172.29.219.4/)" = 172.29.219.2
 printf 'Reallocated client IP does not inherit a former routing group\n'
 
@@ -235,6 +268,63 @@ printf 'Rejected reassignment does not activate the deleted peer policy\n'
 jq --argjson replacement "$replacement" '.groups[0].clients = [$replacement] | .groups[1].clients = []' \
   "$scratch/before-reuse.json" > "$scratch/unassigned.json"
 mv "$scratch/unassigned.json" "$scratch/policy.json"
+apply_policy
+
+# A CIDR edit changes the peer configuration first. The separate interface
+# restart then activates the new server subnet without another policy revision.
+jq --argjson peer "$b" '.groups[1].clients = [$peer]' "$scratch/policy.json" > "$scratch/assigned.json"
+mv "$scratch/assigned.json" "$scratch/policy.json"
+apply_policy
+dc exec -T client-b wg-quick down /tmp/client.conf
+connect_fixture_peer client-b "$b"
+test "$(dc exec -T client-b curl -fsS --max-time 8 http://172.29.219.4/)" = 172.29.219.2
+old_guest_ip=$(peer_ip client-b)
+pause_wireguard_sync
+api -d '{"ipv4Cidr":"10.219.77.0/25","ipv6Cidr":"fd8d:219:77::/64"}' \
+  "$base/api/admin/interface/cidr" >/dev/null &
+cidr_job=$!
+wait_wireguard_sync
+request=$(dc exec -T wg-easy cat /policy/request.json)
+revision=$(printf '%s\n' "$request" | jq -er .revision)
+printf '%s\n' "$request" | jq -e --arg address "${old_guest_ip%/*}" --argjson owner "$replacement" \
+  '.sourcePeers[$address] == $owner' >/dev/null
+for attempt in $(seq 1 12); do
+  state=$(api "$base/api/admin/routing" | jq -r --arg revision "$revision" \
+    '.status | select(.revision == $revision) | .state')
+  if test "$state" = applied; then break; fi
+  sleep 1
+done
+test "$state" = applied
+seen=$(dc exec -T client-b curl -fsS --max-time 4 http://172.29.219.4/ || true)
+resume_wireguard_sync "$cidr_job"
+if test -n "$seen"; then
+  printf 'The old peer reached %s while its address was being reassigned\n' "$seen" >&2
+  exit 1
+fi
+printf 'A changing source IP owner stays blocked until WireGuard syncs\n'
+capture_rules() {
+  dc exec -T wg-easy nft list chain inet wg_easy_routing capture
+}
+capture_rules | grep -q 'ip daddr 10.219.77.0/24'
+api -X POST "$base/api/admin/interface/restart" >/dev/null
+dc exec -T wg-easy ip -4 -o addr show dev wg0 | grep -q '10.219.77.1/25'
+for attempt in $(seq 1 10); do
+  if capture_rules | grep -q 'ip daddr 10.219.77.0/25'; then break; fi
+  sleep 1
+done
+if ! capture_rules | grep -q 'ip daddr 10.219.77.0/25'; then
+  capture_rules >&2
+  exit 1
+fi
+for alias in client-a client-b; do
+  dc exec -T "$alias" wg-quick down /tmp/client.conf
+done
+connect_fixture_peer client-a "$replacement"
+connect_fixture_peer client-b "$b"
+assert_exit client-a home.by 172.29.219.3
+printf 'Routing exclusions follow the active WireGuard subnet\n'
+jq '.groups[1].clients = []' "$scratch/policy.json" > "$scratch/guest.json"
+mv "$scratch/guest.json" "$scratch/policy.json"
 apply_policy
 
 dc stop router

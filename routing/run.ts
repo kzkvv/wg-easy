@@ -54,13 +54,14 @@ function command(bin: string, args: string[], input?: string) {
 }
 
 function addresses(device: string) {
-  return (
-    (
-      JSON.parse(command('ip', ['-j', 'address', 'show', 'dev', device])) as {
-        addr_info: InterfaceAddress[];
-      }[]
-    )[0]?.addr_info ?? []
-  );
+  const [entry] = JSON.parse(
+    command('ip', ['-j', 'address', 'show', 'dev', device])
+  ) as { addr_info: InterfaceAddress[] }[];
+  return (entry?.addr_info ?? []).map(({ family, local, prefixlen }) => ({
+    family,
+    local,
+    prefixlen,
+  }));
 }
 
 function verifySources(request: RoutingRequest, networks: InterfaceAddress[]) {
@@ -169,6 +170,7 @@ function ensureRouting(request: RoutingRequest) {
 let processBox: ChildProcess | undefined;
 let applied: RoutingRequest | undefined;
 let appliedNft: string | undefined;
+let appliedNetworks: string | undefined;
 let processed: string | undefined;
 let retryAt = 0;
 let closing = false;
@@ -302,6 +304,7 @@ async function apply(request: RoutingRequest) {
     await writeRecord('applied.json', request);
     applied = request;
     appliedNft = nextNft;
+    appliedNetworks = JSON.stringify(networks);
   } catch (error) {
     if (switched) {
       await stopBox();
@@ -320,6 +323,17 @@ async function apply(request: RoutingRequest) {
   }
 }
 
+function refreshCapture(request: RoutingRequest) {
+  const networks = addresses(inbound);
+  const signature = JSON.stringify(networks);
+  if (signature === appliedNetworks) return;
+  verifySources(request, networks);
+  const rules = renderNft(request, inbound, networks);
+  command('nft', ['-f', '-'], rules);
+  appliedNft = rules;
+  appliedNetworks = signature;
+}
+
 await mkdir(runtime, { recursive: true, mode: 0o700 });
 await mkdir('/var/lib/wg-routing', { recursive: true, mode: 0o700 });
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
@@ -328,18 +342,30 @@ for (const signal of ['SIGINT', 'SIGTERM'] as const) {
   });
 }
 
+let lastApplied: RoutingRequest | undefined;
 try {
-  const previous = await readRequest('applied.json');
-  await apply(previous);
-  processed = previous.revision;
-  await status(previous.revision, 'applied');
+  lastApplied = await readRequest('applied.json');
 } catch (error) {
   if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-    console.error('Could not restore last applied routing policy', error);
+    console.error('Could not read last applied routing policy', error);
   }
 }
 
+let restoreAt = 0;
+let networkCheckAt = 0;
 while (!closing) {
+  if (!applied && lastApplied && Date.now() >= restoreAt) {
+    try {
+      await apply(lastApplied);
+      processed = lastApplied.revision;
+      retryAt = 0;
+      await status(lastApplied.revision, 'applied');
+    } catch (error) {
+      console.error('Could not restore last applied routing policy', error);
+      restoreAt = Date.now() + 5000;
+    }
+  }
+
   let revision = '';
   try {
     const request = await readRequest('request.json');
@@ -369,6 +395,14 @@ while (!closing) {
       if (processed === revision) retryAt = Date.now() + 10000;
       console.error(message);
       await status(revision, 'error', message);
+    }
+  }
+  if (applied?.groups.length && Date.now() >= networkCheckAt) {
+    networkCheckAt = Date.now() + 2000;
+    try {
+      refreshCapture(applied);
+    } catch (error) {
+      console.error('Could not refresh routing capture rules', error);
     }
   }
   await sleep(1000);

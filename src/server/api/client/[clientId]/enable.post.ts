@@ -31,8 +31,7 @@ export default definePermissionEventHandler(
       });
     }
 
-    await Database.clients.toggle(clientId, true);
-    await WireGuard.saveConfig();
+    await WireGuard.saveConfig(() => Database.clients.toggle(clientId, true));
     return { success: true };
   }
 );
