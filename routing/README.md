@@ -66,6 +66,8 @@ A departing peer's forwarding guard stays in place until WireGuard has removed
 it. An address that changes owners can use the new owner's rules once WireGuard
 applies the peer change. Assigned Internet traffic stays blocked while the
 companion is unavailable.
+If a WireGuard configuration change fails to sync, restart the interface
+before changing routing assignments or enabling the per-client firewall.
 
 The existing wg-easy per-client firewall applies in the forwarding chain.
 Routing groups intercept traffic before that chain, so the panel keeps these

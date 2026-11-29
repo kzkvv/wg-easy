@@ -266,6 +266,15 @@ class WireGuard {
   }
 
   async Restart() {
+    if (process.env.WG_ROUTING_DIR) {
+      await refreshRoutingPolicy(async () => {
+        const wgInterface = await Database.interfaces.get();
+        await this.#saveWireguardConfig(wgInterface);
+        await wg.restart(wgInterface.name);
+        await this.#applyFirewallRules(wgInterface);
+      });
+      return;
+    }
     const wgInterface = await Database.interfaces.get();
     await wg.restart(wgInterface.name);
   }

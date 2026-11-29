@@ -22,6 +22,7 @@ import {
 const directory = process.env.WG_ROUTING_DIR;
 const emptyPolicy: RoutingPolicy = { groups: [] };
 let queue: Promise<unknown> = Promise.resolve();
+let peerSyncPending = false;
 const pendingPeerChanges = new Set<string>();
 const pendingPeerMarks = new Set<string>();
 
@@ -29,6 +30,16 @@ function serialized<T>(operation: () => Promise<T>) {
   const next = queue.then(operation);
   queue = next.catch(() => {});
   return next;
+}
+
+function requireSyncedPeers() {
+  if (peerSyncPending) {
+    throw createError({
+      statusCode: 409,
+      statusMessage:
+        'WireGuard configuration is out of sync. Restart the interface before changing routing.',
+    });
+  }
 }
 
 async function readJson(name: string): Promise<unknown> {
@@ -226,6 +237,9 @@ export function refreshRoutingPolicy<T>(
       await sync?.();
       return result;
     }
+    // The database update can commit even when the kernel update fails.
+    // Keep rejecting new assignments until both views agree again.
+    if (sync) peerSyncPending = true;
     // Keep stale identifiers from being reactivated if a peer is removed.
     const policy = await loadPolicy();
     const peers = new Set(
@@ -243,6 +257,7 @@ export function refreshRoutingPolicy<T>(
       await installIngressGuard(next, false);
       pendingPeerChanges.clear();
       pendingPeerMarks.clear();
+      peerSyncPending = false;
     }
     return result;
   };
@@ -277,6 +292,7 @@ export function saveRoutingPolicy(policy: RoutingPolicy) {
     });
   }
   return serialized(async () => {
+    requireSyncedPeers();
     const [wg, peers] = await Promise.all([
       Database.interfaces.get(),
       Database.clients.getAllPublic({}),
@@ -304,6 +320,7 @@ export function saveRoutingPolicy(policy: RoutingPolicy) {
 export function updateWithRoutingFirewallGuard<T>(update: () => Promise<T>) {
   if (!directory) return update();
   return serialized(async () => {
+    requireSyncedPeers();
     const policy = await loadPolicy();
     const request = (await readJson('request.json')) as RoutingRequest | null;
     const status = (await readJson('status.json')) as {

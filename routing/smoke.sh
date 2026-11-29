@@ -216,7 +216,7 @@ peer_ip() {
 old_ip=$(peer_ip client-a)
 pause_wireguard_sync() {
   dc exec -T wg-easy sh -ec '
-  rm -f /tmp/wg-sync-paused /tmp/wg-sync-release
+  rm -f /tmp/wg-sync-paused /tmp/wg-sync-release /tmp/wg-sync-fail
   mv /usr/bin/wg /usr/bin/wg-real
   cat >/usr/bin/wg
   chmod 0755 /usr/bin/wg
@@ -224,6 +224,7 @@ pause_wireguard_sync() {
 #!/bin/sh
 if [ "$1" = syncconf ]; then
   touch /tmp/wg-sync-paused
+  if test -f /tmp/wg-sync-fail; then exit 1; fi
   for attempt in $(seq 1 30); do
     test -f /tmp/wg-sync-release && break
     sleep 1
@@ -348,6 +349,50 @@ jq '.firewallEnabled = false' "$scratch/firewall.json" | api -d @- "$base/api/ad
 mv "$scratch/before-firewall.json" "$scratch/policy.json"
 apply_policy
 printf 'Firewall and routing assignments reject activation together\n'
+
+# A failed sync leaves the old keys and addresses live even though SQLite
+# has already moved the addresses. Routing must wait for kernel recovery.
+mv "$scratch/policy.json" "$scratch/before-sync-failure.json"
+printf '{"groups":[]}\n' >"$scratch/policy.json"
+apply_policy
+test "$(dc exec -T client-b curl -fsS --max-time 6 http://172.29.219.4/)" = 172.29.219.2
+old_guest_ip=$(peer_ip client-b)
+pause_wireguard_sync
+dc exec -T wg-easy touch /tmp/wg-sync-fail
+test "$(http_status -d '{"ipv4Cidr":"10.219.77.0/24","ipv6Cidr":"fd8d:219:77::/64"}' \
+  "$base/api/admin/interface/cidr")" = 500
+dc exec -T wg-easy test -f /tmp/wg-sync-paused
+dc exec -T wg-easy mv /usr/bin/wg-real /usr/bin/wg
+api "$base/api/client/$replacement/configuration" >"$scratch/after-failed-sync.conf"
+grep -Fq "Address = $old_guest_ip" "$scratch/after-failed-sync.conf"
+code=$(http_status -X PUT -d @"$scratch/before-sync-failure.json" "$base/api/admin/routing")
+if test "$code" != 409; then
+  if test "$code" = 200; then
+    for attempt in $(seq 1 6); do
+      seen=$(dc exec -T client-b curl -fsS --max-time 3 http://172.29.219.4/ || true)
+      if test "$seen" = 172.29.219.3; then
+        printf 'The old peer used the new owner routing after failed sync\n' >&2
+        break
+      fi
+      sleep 1
+    done
+  fi
+  printf 'Expected routing changes to wait after a failed sync, got HTTP %s\n' "$code" >&2
+  exit 1
+fi
+test "$(http_status -d @"$scratch/firewall.json" "$base/api/admin/interface")" = 409
+test "$(dc exec -T client-b curl -fsS --max-time 6 http://172.29.219.4/)" = 172.29.219.2
+api -X POST "$base/api/admin/interface/restart" >/dev/null
+for alias in client-a client-b; do
+  dc exec -T "$alias" wg-quick down /tmp/client.conf
+done
+connect_fixture_peer client-a "$replacement"
+connect_fixture_peer client-b "$b"
+mv "$scratch/before-sync-failure.json" "$scratch/policy.json"
+apply_policy
+assert_exit client-a home.by 172.29.219.3
+assert_exit client-b home.by 172.29.219.2
+printf 'Failed peer sync blocks routing changes until WireGuard restart\n'
 
 dc stop router
 if dc exec -T client-a curl -fsS --max-time 3 http://172.29.219.4/; then
