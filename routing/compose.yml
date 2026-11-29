@@ -1,0 +1,94 @@
+services:
+  wg-easy:
+    build:
+      context: ..
+    environment:
+      INSECURE: 'true'
+      DISABLE_IPV6: 'true'
+      DISABLE_VERSION_CHECK: 'true'
+      INIT_ENABLED: 'true'
+      INIT_USERNAME: routing-admin
+      INIT_PASSWORD: '${ROUTING_TEST_PASSWORD:?Set a test password}'
+      INIT_HOST: wg-easy
+      INIT_PORT: '51820'
+      INIT_IPV4_CIDR: 10.219.77.0/24
+      INIT_IPV6_CIDR: fd8d:219:77::/64
+      INIT_DNS: 172.29.219.4
+      INIT_ALLOWED_IPS: 0.0.0.0/0
+      WG_ROUTING_DIR: /policy
+    ports:
+      - '127.0.0.1::51821'
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun
+    sysctls:
+      net.ipv4.ip_forward: '1'
+      net.ipv4.conf.all.src_valid_mark: '0'
+      net.ipv4.conf.all.rp_filter: '0'
+      net.ipv4.conf.default.rp_filter: '0'
+    volumes:
+      - wireguard:/etc/wireguard
+      - policy:/policy
+    networks:
+      lab:
+        ipv4_address: 172.29.219.2
+  router:
+    build:
+      context: ..
+      dockerfile: routing/Dockerfile
+    network_mode: service:wg-easy
+    cap_add:
+      - NET_ADMIN
+    environment:
+      ROUTING_DNS_SERVER: 172.29.219.4
+    volumes:
+      - policy:/policy
+  fixture:
+    image: docker.io/library/node:krypton-alpine@sha256:06d7adf3e0ef61a13f1d28682726366f97a15aa1888c934d3ecec86c33918b53
+    command: ['node', '/fixture.mjs']
+    volumes:
+      - ./fixture.mjs:/fixture.mjs:ro
+    networks:
+      lab:
+        ipv4_address: 172.29.219.4
+  fs:
+    build:
+      context: ..
+      dockerfile: routing/test-peer.Dockerfile
+    command: ['sleep', 'infinity']
+    cap_add:
+      - NET_ADMIN
+    sysctls:
+      net.ipv4.ip_forward: '1'
+    networks:
+      lab:
+        ipv4_address: 172.29.219.3
+  client-a: &client
+    build:
+      context: ..
+      dockerfile: routing/test-peer.Dockerfile
+    command: ['sleep', 'infinity']
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun
+    sysctls:
+      net.ipv4.conf.all.src_valid_mark: '1'
+    networks:
+      lab:
+        ipv4_address: 172.29.219.5
+  client-b:
+    <<: *client
+    networks:
+      lab:
+        ipv4_address: 172.29.219.6
+
+networks:
+  lab:
+    ipam:
+      config:
+        - subnet: 172.29.219.0/24
+volumes:
+  wireguard:
+  policy:

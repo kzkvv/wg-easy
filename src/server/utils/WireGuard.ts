@@ -7,6 +7,7 @@ import { mergeClientStatuses } from '#server/utils/clientStatus';
 import { OLD_ENV, WG_ENV } from '#server/utils/config';
 import { firewall } from '#server/utils/firewall';
 import { encodeQRCode } from '#server/utils/qr';
+import { refreshRoutingPolicy } from '#server/utils/routingPolicy';
 import type { ID } from '#server/utils/types';
 import { wg } from '#server/utils/wgHelper';
 import { setIntervalImmediately } from '#shared/utils/time';
@@ -24,6 +25,7 @@ class WireGuard {
    */
   async saveConfig() {
     const wgInterface = await Database.interfaces.get();
+    await refreshRoutingPolicy();
     await this.#saveWireguardConfig(wgInterface);
     await this.#syncWireguardConfig(wgInterface);
     await this.#applyFirewallRules(wgInterface);
@@ -201,6 +203,7 @@ class WireGuard {
     }
 
     WG_DEBUG(`Starting Wireguard Interface ${wgInterface.name}...`);
+    await refreshRoutingPolicy();
     await this.#saveWireguardConfig(wgInterface);
     await wg.down(wgInterface.name).catch(() => {});
     await wg.up(wgInterface.name).catch((err) => {

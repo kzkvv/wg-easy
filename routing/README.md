@@ -1,0 +1,59 @@
+# Routing groups
+
+This optional deployment runs sing-box in the WireGuard container's network
+namespace. Ordinary WireGuard clients use the same VPN tunnel. The routing
+service selects an internet exit from their original source IP and the group's
+ordered rules.
+
+## Local Docker test
+
+Run from the repository root with Docker Compose, curl, jq and OpenSSL:
+
+    sh routing/smoke.sh
+
+The stand uses two WireGuard peers, a second WireGuard tunnel as the BY exit and
+a fixture that reports the source IP it saw. Its admin port binds to a random
+loopback port. The script creates an isolated Compose project and removes its
+containers, data volumes and test credentials on exit.
+
+## WireGuard gateway integration
+
+- Give the companion the wg-easy network namespace using the Compose
+  network_mode setting with service:wg-easy. Add the NET_ADMIN capability.
+  Set IPv4 src_valid_mark and reverse-path filtering to 0 in this isolated
+  namespace so marked TPROXY packets can reach the listener.
+- Set WG_ROUTING_DIR=/policy in wg-easy. Mount the same dedicated policy volume
+  at /policy in both containers. The service consumes only typed routing
+  policies. It builds its own sing-box and nftables configuration.
+- Provision an independent WireGuard link called wg-by in that namespace.
+  Configure the far peer to forward and NAT through its own uplink. Bring the
+  link up with Table = off. The service installs policy routes in its own tables.
+- Set ROUTING_DNS_SERVER to an IPv4 or IPv6 resolver reachable from the
+  container. The defaults are 1.1.1.1, ingress wg0 and BY device wg-by.
+- Use a VPN profile that sends the destinations to be classified through
+  WireGuard. Group policies only process TCP and UDP traffic that enters through
+  the configured WireGuard interface.
+
+## Policy behavior
+
+Open **Admin → Routing**. Assign each peer to one group. Rules are evaluated in
+the displayed order and the group default covers the remaining destinations.
+An assigned group reaches the ordinary VPS uplink through NL and the transit
+WireGuard interface through BY. Unassigned peers follow the normal wg-easy path.
+Use a reachable DNS server in client profiles. Assigned DNS traffic is
+intercepted for domain routing, including domains sharing an address, while
+unassigned clients use their configured server directly. Connections without
+usable DNS or hostname information can still match IP rules.
+Regular expressions use the sing-box Go regex syntax.
+
+The companion confirms a revision after checking its configuration and opening
+its listeners. It persists the last applied policy and restores it on restart.
+If a replacement is rejected, peers still assigned to routing can use the last
+applied rules. The WireGuard process installs its ingress guard before enabling
+the interface, including after a container recreation. Assigned Internet
+traffic stays blocked while the companion is unavailable.
+
+The existing wg-easy per-client firewall applies in the forwarding chain.
+Routing groups intercept traffic before that chain, so the panel keeps these
+two modes mutually exclusive. Clear group assignments and wait for the empty
+policy to apply before enabling the per-client firewall.
