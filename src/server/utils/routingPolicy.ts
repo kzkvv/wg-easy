@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { isIP } from 'node:net';
 import { join } from 'node:path';
@@ -10,7 +10,8 @@ import Database from '#server/utils/Database';
 import { WG_ENV } from '#server/utils/config';
 import {
   asCidr,
-  policyMark,
+  routingPeerMark,
+  routingRevision,
   routingPolicySchema,
   routingRequestMaxBytes,
   routingRequestSchema,
@@ -21,6 +22,7 @@ import {
 const directory = process.env.WG_ROUTING_DIR;
 const emptyPolicy: RoutingPolicy = { groups: [] };
 let queue: Promise<unknown> = Promise.resolve();
+const pendingPeerChanges = new Set<string>();
 
 function serialized<T>(operation: () => Promise<T>) {
   const next = queue.then(operation);
@@ -69,33 +71,41 @@ async function runtimeRequest(policy: RoutingPolicy): Promise<RoutingRequest> {
   const byId = new Map(
     peers.filter((peer) => peer.enabled).map((peer) => [peer.id, peer])
   );
+  const sourcePeers: Record<string, number> = {};
   const groups = wg.firewallEnabled
     ? []
     : policy.groups.flatMap(({ clients, ...group }) => {
         const sources = clients.flatMap((id) => {
           const peer = byId.get(id);
           if (!peer || peer.interfaceId !== wg.name) return [];
-          return WG_ENV.DISABLE_IPV6
+          const addresses = WG_ENV.DISABLE_IPV6
             ? [peer.ipv4Address]
             : [peer.ipv4Address, peer.ipv6Address];
+          for (const address of addresses) sourcePeers[address] = id;
+          return addresses;
         });
         return sources.length ? [{ ...group, sources }] : [];
       });
 
   return routingRequestSchema.parse({
     version: 1,
-    revision: createHash('sha256').update(JSON.stringify(groups)).digest('hex'),
+    revision: routingRevision(groups, sourcePeers),
     groups,
+    sourcePeers,
     policy,
   });
 }
 
-async function installIngressGuard(request: RoutingRequest) {
+async function installIngressGuard(
+  request: RoutingRequest,
+  keepBlocked: ReadonlySet<string> = pendingPeerChanges
+) {
   const wg = await Database.interfaces.get();
   if (!/^[a-zA-Z0-9_.-]{1,15}$/.test(wg.name)) {
     throw new Error('Invalid routing interface name');
   }
   const sources = request.groups.flatMap((group) => group.sources);
+  const peerMaps: string[] = [];
   const capture: string[] = [];
   const forward: string[] = [];
   for (const [protocol, cidr] of [
@@ -104,24 +114,47 @@ async function installIngressGuard(request: RoutingRequest) {
   ] as const) {
     const family = protocol === 'ip' ? 4 : 6;
     const members = sources.filter((address) => isIP(address) === family);
-    if (!members.length) continue;
+    const blocked = [...new Set([...members, ...keepBlocked])].filter(
+      (address) => isIP(address) === family
+    );
+    if (!blocked.length) continue;
     const subnet = asCidr(cidr);
     if (!subnet) throw new Error('Invalid routing client subnet');
-    const match =
-      'iifname "' +
-      wg.name +
-      '" ' +
-      protocol +
-      ' saddr { ' +
-      members.join(', ') +
-      ' }';
-    capture.push(match + ' meta mark set ' + policyMark);
-    forward.push(match + ' ' + protocol + ' daddr != ' + subnet + ' drop');
+    const source = 'iifname "' + wg.name + '" ' + protocol + ' saddr ';
+    forward.push(
+      source +
+        '{ ' +
+        blocked.join(', ') +
+        ' } ' +
+        protocol +
+        ' daddr != ' +
+        subnet +
+        ' drop'
+    );
+    if (!members.length) continue;
+    const match = source + '{ ' + members.join(', ') + ' }';
+    const map = 'peer_marks' + family;
+    const addressType = family === 4 ? 'ipv4_addr' : 'ipv6_addr';
+    const entries = members.map(
+      (address) =>
+        address + ' : ' + routingPeerMark(request.sourcePeers?.[address])
+    );
+    peerMaps.push(
+      'map ' +
+        map +
+        ' { type ' +
+        addressType +
+        ' : mark; elements = { ' +
+        entries.join(', ') +
+        ' }; }'
+    );
+    capture.push(match + ' meta mark set ' + protocol + ' saddr map @' + map);
   }
 
   const rules = [
     'destroy table inet wg_easy_eligibility',
     'table inet wg_easy_eligibility {',
+    ...peerMaps,
     'chain eligible { type filter hook prerouting priority mangle - 5; policy accept;',
     ...capture,
     '}',
@@ -162,12 +195,21 @@ async function publishPolicy(policy: RoutingPolicy) {
     await installIngressGuard(previous ?? (await runtimeRequest(emptyPolicy)));
     throw error;
   }
-  return { revision: next.revision };
+  return next;
 }
 
-export function refreshRoutingPolicy() {
-  if (!directory) return Promise.resolve();
+export function refreshRoutingPolicy(sync?: () => Promise<void>) {
+  if (!directory) return sync ? sync() : Promise.resolve();
   return serialized(async () => {
+    // A deleted peer can still use WireGuard until syncconf finishes.
+    if (sync) {
+      const previous = routingRequestSchema
+        .nullable()
+        .parse(await readJson('request.json'));
+      for (const group of previous?.groups ?? []) {
+        for (const address of group.sources) pendingPeerChanges.add(address);
+      }
+    }
     // Keep stale identifiers from being reactivated if a peer is removed.
     const policy = await loadPolicy();
     const peers = new Set(
@@ -179,7 +221,12 @@ export function refreshRoutingPolicy() {
         clients: group.clients.filter((id) => peers.has(id)),
       })),
     };
-    await publishPolicy(cleaned);
+    const next = await publishPolicy(cleaned);
+    if (sync) {
+      await sync();
+      await installIngressGuard(next, new Set());
+      pendingPeerChanges.clear();
+    }
   });
 }
 
@@ -230,7 +277,8 @@ export function saveRoutingPolicy(policy: RoutingPolicy) {
         statusMessage: 'Routing policy references a missing client',
       });
     }
-    return publishPolicy(policy);
+    const { revision } = await publishPolicy(policy);
+    return { revision };
   });
 }
 

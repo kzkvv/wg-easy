@@ -25,6 +25,9 @@ containers, data volumes and test credentials on exit.
 - Set WG_ROUTING_DIR=/policy in wg-easy. Mount the same dedicated policy volume
   at /policy in both containers. The service consumes only typed routing
   policies. It builds its own sing-box and nftables configuration.
+- Mount a dedicated volume for the companion at /var/lib/wg-routing. It keeps
+  FakeIP mappings stable across container recreation while clients may still
+  have the old DNS answers cached.
 - Provision an independent WireGuard link called wg-by in that namespace.
   Configure the far peer to forward and NAT through its own uplink. Bring the
   link up with Table = off. The service installs policy routes in its own tables.
@@ -48,9 +51,12 @@ Regular expressions use the sing-box Go regex syntax.
 
 The companion confirms a revision after checking its configuration and opening
 its listeners. It persists the last applied policy and restores it on restart.
-If a replacement is rejected, peers still assigned to routing can use the last
-applied rules. The WireGuard process installs its ingress guard before enabling
-the interface, including after a container recreation. Assigned Internet
+If a replacement is rejected, previously assigned peers can keep their last
+applied rules. A different peer using a recycled address needs an applied
+policy for its own assignment. The WireGuard process installs its ingress guard before enabling
+the interface, including after a container recreation. A departing peer's
+forwarding guard stays in place until WireGuard has removed the peer.
+Assigned Internet
 traffic stays blocked while the companion is unavailable.
 
 The existing wg-easy per-client firewall applies in the forwarding chain.

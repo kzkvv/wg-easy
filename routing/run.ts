@@ -1,5 +1,5 @@
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { mkdir, open, rename, rm, writeFile } from 'node:fs/promises';
 import { BlockList, isIP } from 'node:net';
@@ -8,6 +8,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import {
   routingRequestMaxBytes,
   routingRequestSchema,
+  routingRevision,
   type RoutingRequest,
 } from './policy.ts';
 import {
@@ -267,9 +268,7 @@ async function readRequest(name: string) {
     const request = routingRequestSchema.parse(
       JSON.parse(await file.readFile('utf8'))
     );
-    const hash = createHash('sha256')
-      .update(JSON.stringify(request.groups))
-      .digest('hex');
+    const hash = routingRevision(request.groups, request.sourcePeers);
     if (hash !== request.revision) {
       throw new Error('Routing revision does not match the policy');
     }
@@ -294,10 +293,11 @@ async function apply(request: RoutingRequest) {
     command('nft', ['--check', '-f', '-'], nextNft);
     ensureRouting(request);
 
-    // The independent ingress guard protects assigned peers through this switch.
-    command('nft', ['-f', '-'], nextNft);
+    // Stop the previous policy before its listeners can receive newly marked
+    // sources. The independent ingress guard protects the transition.
     switched = true;
     await stopBox();
+    command('nft', ['-f', '-'], nextNft);
     if (request.groups.length) await startBox(request);
     await writeRecord('applied.json', request);
     applied = request;
@@ -321,6 +321,7 @@ async function apply(request: RoutingRequest) {
 }
 
 await mkdir(runtime, { recursive: true, mode: 0o700 });
+await mkdir('/var/lib/wg-routing', { recursive: true, mode: 0o700 });
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
   process.on(signal, () => {
     closing = true;

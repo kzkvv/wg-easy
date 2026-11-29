@@ -87,12 +87,13 @@ jq -nc --argjson a "$a" --argjson b "$b" '
   ]}' > "$scratch/policy.json"
 
 apply_policy() {
+  expected=${1:-applied}
   revision=$(api -X PUT -d @"$scratch/policy.json" "$base/api/admin/routing" | jq -er .revision)
   for attempt in $(seq 1 20); do
     state=$(api "$base/api/admin/routing" | jq -r --arg revision "$revision" \
       '.status | select(.revision == $revision) | .state')
-    if test "$state" = applied; then return; fi
-    if test "$state" = error; then break; fi
+    if test "$state" = "$expected"; then return; fi
+    if test "$state" = error || test "$state" = applied; then break; fi
     sleep 1
   done
   api "$base/api/admin/routing" | jq '.status' >&2
@@ -121,6 +122,23 @@ assert_exit client-b home.by 172.29.219.2
 assert_exit client-a exception.by 172.29.219.2
 test "$(dc exec -T client-a curl -fsS --max-time 6 http://172.29.219.4/)" = 172.29.219.3
 
+# A client can keep using a cached synthetic DNS address when the companion
+# container is replaced. Resolving a different name must not repurpose it.
+cached_home=$(lookup client-a home.by)
+test -n "$cached_home"
+dc up -d --no-deps --force-recreate router
+cached_exception=''
+for attempt in $(seq 1 12); do
+  cached_exception=$(lookup client-a exception.by || true)
+  if test -n "$cached_exception"; then break; fi
+  sleep 1
+done
+test -n "$cached_exception"
+test "$cached_exception" != "$cached_home"
+test "$(lookup client-a home.by)" = "$cached_home"
+test "$(dc exec -T client-a curl -fsS --max-time 5 "http://$cached_home/")" = 172.29.219.3
+printf 'Cached domain address preserves its exit after router recreation\n'
+
 jq --arg pattern '(?i)^exception\.by$' '.groups[0].rules[0] |= (.kind = "regex" | .value = $pattern)' \
   "$scratch/policy.json" > "$scratch/regex.json"
 mv "$scratch/regex.json" "$scratch/policy.json"
@@ -136,10 +154,7 @@ assert_exit client-a exception.by 172.29.219.3
 cp "$scratch/policy.json" "$scratch/valid.json"
 jq '.groups[0].rules[0] |= (.kind = "regex" | .value = "(?<=a)b")' \
   "$scratch/valid.json" > "$scratch/policy.json"
-if apply_policy >"$scratch/rejected.log" 2>&1; then
-  printf 'Expected sing-box to reject the native regex\n' >&2
-  exit 1
-fi
+apply_policy error
 dc restart router
 for attempt in $(seq 1 10); do
   if test "$(dc exec -T client-a curl -fsS --max-time 2 http://172.29.219.4/ 2>/dev/null || true)" = 172.29.219.3; then
@@ -162,21 +177,60 @@ assert_exit client-a exception.by 172.29.219.3
 cp "$scratch/policy.json" "$scratch/before-reuse.json"
 jq '.groups[1].rules += [{kind:"regex",value:"(?<=a)b",exit:"BY",network:"any",port:null}]' \
   "$scratch/before-reuse.json" > "$scratch/policy.json"
-if apply_policy >"$scratch/rejected.log" 2>&1; then
-  printf 'Expected invalid replacement policy\n' >&2
-  exit 1
-fi
+apply_policy error
 peer_ip() {
   dc exec -T client-a ip -4 -o address show dev client | awk '{print $4}'
 }
 old_ip=$(peer_ip)
-api -X DELETE "$base/api/client/$a" >/dev/null
+# Hold syncconf just after deletion removes the peer from the persisted policy.
+# The old peer remains connected at this point and must not escape over NL.
+dc exec -T wg-easy sh -ec '
+  mv /usr/bin/wg /usr/bin/wg-real
+  cat >/usr/bin/wg
+  chmod 0755 /usr/bin/wg
+' <<'WRAPPER'
+#!/bin/sh
+if [ "$1" = syncconf ]; then
+  touch /tmp/wg-sync-paused
+  for attempt in $(seq 1 14); do
+    test -f /tmp/wg-sync-release && break
+    sleep 1
+  done
+fi
+exec /usr/bin/wg-real "$@"
+WRAPPER
+api -X DELETE "$base/api/client/$a" >/dev/null &
+delete_job=$!
+for attempt in $(seq 1 10); do
+  if dc exec -T wg-easy test -f /tmp/wg-sync-paused; then break; fi
+  sleep 1
+done
+dc exec -T wg-easy test -f /tmp/wg-sync-paused
+seen=$(dc exec -T client-a curl -fsS --max-time 4 http://172.29.219.4/ || true)
+dc exec -T wg-easy touch /tmp/wg-sync-release
+wait "$delete_job"
+dc exec -T wg-easy mv /usr/bin/wg-real /usr/bin/wg
+test -z "$seen"
+printf 'The departing peer cannot escape to NL during WireGuard sync\n'
 replacement=$(api -d '{"name":"replacement","expiresAt":null}' "$base/api/client" | jq -er .clientId)
 dc exec -T client-a wg-quick down /tmp/client.conf
 connect_fixture_peer client-a "$replacement"
 test "$(peer_ip)" = "$old_ip"
 test "$(dc exec -T client-a curl -fsS --max-time 6 http://172.29.219.4/)" = 172.29.219.2
 printf 'Reallocated client IP does not inherit a former routing group\n'
+
+# Assign the new peer while the guest policy is still invalid. Its marker must
+# also differ from the original peer's marker when both have the same source IP.
+jq --argjson replacement "$replacement" '.groups[0].clients = [] | .groups[1].clients += [$replacement]' \
+  "$scratch/policy.json" > "$scratch/new-owner.json"
+mv "$scratch/new-owner.json" "$scratch/policy.json"
+apply_policy error
+if dc exec -T client-a curl -fsS --max-time 3 http://172.29.219.4/; then
+  printf '\nNewly assigned peer inherited routing from the previous address owner\n' >&2
+  exit 1
+fi
+printf 'Rejected reassignment does not activate the deleted peer policy\n'
+
 
 jq --argjson replacement "$replacement" '.groups[0].clients = [$replacement] | .groups[1].clients = []' \
   "$scratch/before-reuse.json" > "$scratch/unassigned.json"

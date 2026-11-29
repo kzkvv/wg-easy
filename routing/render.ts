@@ -2,7 +2,7 @@ import { isIP } from 'node:net';
 import { domainToASCII } from 'node:url';
 import {
   asCidr,
-  policyMark,
+  routingPeerMark,
   type RoutingRequest,
   type RoutingRule,
 } from './policy.ts';
@@ -108,7 +108,7 @@ export function renderSingBox(
     experimental: {
       cache_file: {
         enabled: true,
-        path: '/run/wg-routing/fakeip.db',
+        path: '/var/lib/wg-routing/fakeip.db',
         store_fakeip: true,
       },
     },
@@ -162,14 +162,11 @@ export function renderNft(
     const addressType = family === 4 ? 'ipv4_addr' : 'ipv6_addr';
     const sources = clients.filter((address) => isIP(address) === family);
     const match =
-      'iifname "' +
-      inbound +
-      '" meta mark ' +
-      policyMark +
-      ' ' +
-      ip +
-      ' saddr @peers' +
-      family;
+      'iifname "' + inbound + '" ' + ip + ' saddr . meta mark @peers' + family;
+    const peers = sources.map(
+      (address) =>
+        address + ' . ' + routingPeerMark(request.sourcePeers?.[address])
+    );
     const redirectTo = family === 4 ? 'ip to 127.0.0.1:' : 'ip6 to [::1]:';
     const reroute =
       ' tproxy ' +
@@ -183,8 +180,8 @@ export function renderNft(
         family +
         ' { type ' +
         addressType +
-        '; elements = { ' +
-        sources.join(', ') +
+        ' . mark; elements = { ' +
+        peers.join(', ') +
         ' }; }'
     );
     redirect.push(
@@ -219,9 +216,7 @@ export function renderNft(
     'chain protect { type filter hook input priority -1; policy accept;',
     ...active.map(
       (family) =>
-        'meta nfproto ' +
-        (family === 4 ? 'ipv4' : 'ipv6') +
-        ' meta mark != ' +
+        'meta mark != ' +
         mark +
         ' meta l4proto { tcp, udp } th dport ' +
         proxyPorts[family] +

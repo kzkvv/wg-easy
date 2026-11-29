@@ -1,9 +1,17 @@
+import { createHash } from 'node:crypto';
 import { isIP } from 'node:net';
 import { domainToASCII } from 'node:url';
 
 import { z } from 'zod';
 
-export const policyMark = '0x776702';
+const legacyPolicyMark = '0x776702';
+const peerMarkBase = 0x80000000;
+
+export function routingPeerMark(peerId: number | undefined) {
+  return peerId === undefined
+    ? legacyPolicyMark
+    : '0x' + (peerMarkBase + peerId).toString(16);
+}
 export const routingRequestMaxBytes = 4_000_000;
 
 const exits = z.enum(['NL', 'BY']);
@@ -97,13 +105,46 @@ export const routingRequestSchema = z
     revision: z.string().regex(/^[a-f0-9]{64}$/),
     groups: z.array(runtimeGroup).max(24),
     policy: routingPolicySchema.optional(),
+    sourcePeers: z
+      .record(
+        z.string().refine((address) => isIP(address) > 0),
+        z
+          .number()
+          .int()
+          .positive()
+          .max(peerMarkBase - 1)
+      )
+      .optional(),
   })
   .refine((data) => distinct(data.groups.flatMap((group) => group.sources)), {
     path: ['groups'],
     message: 'Each source address can belong to only one routing group',
-  });
+  })
+  .refine(
+    ({ groups, sourcePeers }) => {
+      if (!sourcePeers) return true;
+      const sources = groups.flatMap((group) => group.sources);
+      return (
+        sources.length === Object.keys(sourcePeers).length &&
+        sources.every((source) => Object.hasOwn(sourcePeers, source))
+      );
+    },
+    {
+      path: ['sourcePeers'],
+      message: 'Source peer IDs must cover exactly the assigned addresses',
+    }
+  );
 
 export type RoutingPolicy = z.infer<typeof routingPolicySchema>;
 export type RoutingGroup = RoutingPolicy['groups'][number];
 export type RoutingRule = RoutingGroup['rules'][number];
 export type RoutingRequest = z.infer<typeof routingRequestSchema>;
+
+export function routingRevision(
+  groups: RoutingRequest['groups'],
+  sourcePeers: RoutingRequest['sourcePeers']
+) {
+  // Snapshots from before peer-specific marking used only the group list.
+  const input = sourcePeers ? { groups, sourcePeers } : groups;
+  return createHash('sha256').update(JSON.stringify(input)).digest('hex');
+}

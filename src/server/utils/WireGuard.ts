@@ -25,10 +25,11 @@ class WireGuard {
    */
   async saveConfig() {
     const wgInterface = await Database.interfaces.get();
-    await refreshRoutingPolicy();
-    await this.#saveWireguardConfig(wgInterface);
-    await this.#syncWireguardConfig(wgInterface);
-    await this.#applyFirewallRules(wgInterface);
+    await refreshRoutingPolicy(async () => {
+      await this.#saveWireguardConfig(wgInterface);
+      await this.#syncWireguardConfig(wgInterface);
+      await this.#applyFirewallRules(wgInterface);
+    });
   }
 
   /**
@@ -203,9 +204,9 @@ class WireGuard {
     }
 
     WG_DEBUG(`Starting Wireguard Interface ${wgInterface.name}...`);
-    await refreshRoutingPolicy();
     await this.#saveWireguardConfig(wgInterface);
     await wg.down(wgInterface.name).catch(() => {});
+    await refreshRoutingPolicy();
     await wg.up(wgInterface.name).catch((err) => {
       if (
         err &&
