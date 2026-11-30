@@ -68,6 +68,8 @@ applies the peer change. Assigned Internet traffic stays blocked while the
 companion is unavailable.
 If a WireGuard configuration change fails to sync, restart the interface
 before changing routing assignments or enabling the per-client firewall.
+If an old interface survives teardown during startup, wg-easy keeps the
+previous routing guard and reports the teardown error.
 
 The existing wg-easy per-client firewall applies in the forwarding chain.
 Routing groups intercept traffic before that chain, so the panel keeps these

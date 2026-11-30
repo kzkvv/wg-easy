@@ -208,6 +208,15 @@ class WireGuard {
     WG_DEBUG(`Starting Wireguard Interface ${wgInterface.name}...`);
     await this.#saveWireguardConfig(wgInterface);
     await wg.down(wgInterface.name).catch(() => {});
+    // Publishing new address owners is unsafe while the old peers are live.
+    if (
+      process.env.WG_ROUTING_DIR &&
+      (await wg.listInterfaces()).includes(wgInterface.name)
+    ) {
+      throw new Error(
+        `WireGuard interface ${wgInterface.name} survived teardown. Kept the previous routing guard.`
+      );
+    }
     await refreshRoutingPolicy();
     await wg.up(wgInterface.name).catch((err) => {
       if (

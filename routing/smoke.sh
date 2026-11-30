@@ -13,6 +13,7 @@ cleanup() {
 }
 trap cleanup EXIT
 dc up -d --build
+app_image=$(dc images -q wg-easy)
 router_image=$(dc images -q router)
 
 address=$(dc port wg-easy 51821)
@@ -426,4 +427,5 @@ fi
 printf 'Recreated WireGuard interface preserves the assigned-peer guard\n'
 
 sh routing/test-dual-stack.sh "$router_image"
+sh routing/test-startup-teardown.sh "$app_image"
 printf 'Routing smoke test passed\n'
