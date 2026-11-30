@@ -58,8 +58,10 @@ Regular expressions use the sing-box Go regex syntax.
 The companion confirms a revision after checking its configuration and opening
 its listeners. It saves the last applied policy and retries recovery if the
 WireGuard interface is still starting. If a replacement is rejected, previously
-assigned peers can keep their last applied rules. Routing exclusions follow
-the active WireGuard subnet after an interface restart.
+assigned peers can keep their last applied rules. The companion can restart
+the proxy with those rules while the latest request is missing or unreadable.
+If publishing the status fails, the companion retries it while forwarding traffic.
+Routing exclusions follow the active WireGuard subnet after an interface restart.
 
 The WireGuard process installs its ingress guard before enabling the interface.
 A departing peer's forwarding guard stays in place until WireGuard has removed

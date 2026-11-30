@@ -249,12 +249,24 @@ async function writeRecord(name: string, value: unknown) {
   }
 }
 
-function status(
-  revision: string,
-  state: 'applied' | 'error',
-  message?: string
-) {
-  return writeRecord('status.json', { revision, state, message });
+let pendingStatus:
+  | { revision: string; state: 'applied' | 'error'; message?: string }
+  | undefined;
+
+async function flushStatus() {
+  if (!pendingStatus) return;
+  try {
+    await writeRecord('status.json', pendingStatus);
+    pendingStatus = undefined;
+  } catch (error) {
+    console.error('Could not write routing status:', errorMessage(error));
+  }
+}
+
+function errorMessage(error: unknown) {
+  return error instanceof Error
+    ? error.message.slice(0, 1200)
+    : 'Routing operation failed';
 }
 
 async function readRequest(name: string) {
@@ -359,23 +371,32 @@ while (!closing) {
       await apply(lastApplied);
       processed = lastApplied.revision;
       retryAt = 0;
-      await status(lastApplied.revision, 'applied');
+      pendingStatus = { revision: lastApplied.revision, state: 'applied' };
     } catch (error) {
       console.error('Could not restore last applied routing policy', error);
       restoreAt = Date.now() + 5000;
     }
   }
 
-  let revision = '';
+  let request: RoutingRequest | undefined;
   try {
-    const request = await readRequest('request.json');
-    revision = request.revision;
-    if (processed !== revision || (retryAt > 0 && Date.now() >= retryAt)) {
+    request = await readRequest('request.json');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      console.error('Could not read routing request:', errorMessage(error));
+    }
+  }
+
+  try {
+    if (
+      request &&
+      (processed !== request.revision || (retryAt > 0 && Date.now() >= retryAt))
+    ) {
       // Validate each published revision even when a previous one was rejected.
-      processed = revision;
+      processed = request.revision;
       await apply(request);
       retryAt = 0;
-      await status(revision, 'applied');
+      pendingStatus = { revision: request.revision, state: 'applied' };
     } else if (
       applied?.groups.length &&
       (!processBox ||
@@ -383,18 +404,24 @@ while (!closing) {
         processBox.signalCode !== null)
     ) {
       await stopBox();
-      await startBox(applied);
-      if (applied.revision === revision) await status(revision, 'applied');
+      try {
+        await startBox(applied);
+      } catch (error) {
+        await stopBox();
+        throw error;
+      }
+      if (request?.revision === applied.revision) {
+        pendingStatus = { revision: request.revision, state: 'applied' };
+      }
     }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-      const message =
-        error instanceof Error
-          ? error.message.slice(0, 1200)
-          : 'Routing apply failed';
-      if (processed === revision) retryAt = Date.now() + 10000;
+      const message = errorMessage(error);
       console.error(message);
-      await status(revision, 'error', message);
+      if (request) {
+        if (processed === request.revision) retryAt = Date.now() + 10000;
+        pendingStatus = { revision: request.revision, state: 'error', message };
+      }
     }
   }
   if (applied?.groups.length && Date.now() >= networkCheckAt) {
@@ -405,6 +432,7 @@ while (!closing) {
       console.error('Could not refresh routing capture rules', error);
     }
   }
+  await flushStatus();
   await sleep(1000);
 }
 await stopBox();

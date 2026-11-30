@@ -134,6 +134,55 @@ test "$(dc exec -T client-a curl -fsS --max-time 6 http://172.29.219.4:8080/)" =
 test "$(printf 'probe\n' | dc exec -T client-a nc -u -w 3 172.29.219.4 80)" = 172.29.219.2
 printf 'TCP port and protocol constraints leave unmatched traffic on NL\n'
 
+# A policy read failure must not prevent restarting the last applied proxy.
+for fault in missing malformed; do
+  dc exec -T router sh -ec '
+    mv /policy/request.json /policy/request.saved
+    if test "$1" = malformed; then
+      printf "{\n" > /policy/request.json
+    fi
+    kill -KILL "$(pidof sing-box)"
+  ' sh "$fault"
+  for attempt in $(seq 1 8); do
+    seen=$(dc exec -T client-a curl -fsS --max-time 2 http://172.29.219.4/ 2>/dev/null || true)
+    if test "$seen" = 172.29.219.3; then break; fi
+    test -z "$seen"
+    sleep 1
+  done
+  if test "$seen" != 172.29.219.3; then
+    printf 'The proxy did not recover with a %s request\n' "$fault" >&2
+    exit 1
+  fi
+  dc exec -T router mv /policy/request.saved /policy/request.json
+  api "$base/api/admin/routing" | jq -e --arg revision "$revision" \
+    '.status.revision == $revision and .status.state == "applied"' >/dev/null
+  printf 'The last applied proxy recovers with a %s request\n' "$fault"
+done
+
+# Failure to acknowledge a valid policy must leave it serving traffic.
+dc exec -T router sh -ec 'rm /policy/status.json; mkdir /policy/status.json'
+jq '.groups[0].name = "Status retry"' "$scratch/policy.json" >"$scratch/status-retry.json"
+mv "$scratch/status-retry.json" "$scratch/policy.json"
+revision=$(api -X PUT -d @"$scratch/policy.json" "$base/api/admin/routing" | jq -er .revision)
+for attempt in $(seq 1 8); do
+  applied_revision=$(dc exec -T router cat /policy/applied.json | jq -er .revision)
+  if test "$applied_revision" = "$revision" &&
+    dc logs --tail=20 router | grep -q 'EISDIR.*status\.json'; then break; fi
+  sleep 1
+done
+test "$applied_revision" = "$revision"
+dc logs --tail=20 router | grep -q 'EISDIR.*status\.json'
+test "$(dc exec -T client-a curl -fsS --max-time 6 http://172.29.219.4/)" = 172.29.219.3
+dc exec -T router rmdir /policy/status.json
+for attempt in $(seq 1 8); do
+  if api "$base/api/admin/routing" | jq -e --arg revision "$revision" \
+    '.status.revision == $revision and .status.state == "applied"' >/dev/null; then break; fi
+  sleep 1
+done
+api "$base/api/admin/routing" | jq -e --arg revision "$revision" \
+  '.status.revision == $revision and .status.state == "applied"' >/dev/null
+printf 'The proxy keeps serving a policy and retries its acknowledgement\n'
+
 # A client can keep using a cached synthetic DNS address when the companion
 # container is replaced. Resolving a different name must not repurpose it.
 cached_home=$(lookup client-a home.by)
