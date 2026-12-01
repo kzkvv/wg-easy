@@ -3,12 +3,33 @@
     <p v-if="!data.available">{{ t('routing.unavailable') }}</p>
     <form
       v-else
+      ref="routingForm"
       class="space-y-4"
       @invalid.capture="openInvalidGroup"
       @submit.prevent="save"
     >
       <p v-if="data.firewallEnabled">{{ t('routing.firewallEnabled') }}</p>
       <p v-if="statusMessage" role="status">{{ statusMessage }}</p>
+      <div v-if="policy.groups.length" class="flex justify-end gap-2">
+        <BaseSecondaryButton
+          type="button"
+          class="rounded-lg !px-2"
+          :aria-label="t('routing.collapseAll')"
+          :title="t('routing.collapseAll')"
+          @click="setGroupsOpen(false)"
+        >
+          <ChevronDoubleUpIcon class="h-4 w-4" aria-hidden="true" />
+        </BaseSecondaryButton>
+        <BaseSecondaryButton
+          type="button"
+          class="rounded-lg !px-2"
+          :aria-label="t('routing.expandAll')"
+          :title="t('routing.expandAll')"
+          @click="setGroupsOpen(true)"
+        >
+          <ChevronDoubleDownIcon class="h-4 w-4" aria-hidden="true" />
+        </BaseSecondaryButton>
+      </div>
       <details
         v-for="(group, index) in policy.groups"
         :key="itemKey(group)"
@@ -208,7 +229,12 @@
 </template>
 
 <script setup lang="ts">
-import { Bars3Icon, ChevronDownIcon } from '@heroicons/vue/24/outline';
+import {
+  Bars3Icon,
+  ChevronDoubleDownIcon,
+  ChevronDoubleUpIcon,
+  ChevronDownIcon,
+} from '@heroicons/vue/24/outline';
 
 import { $fetch } from '#imports';
 import type {
@@ -219,6 +245,7 @@ import type {
 
 const { t } = useI18n();
 const { data, refresh } = await useFetch('/api/admin/routing');
+const routingForm = useTemplateRef<HTMLFormElement>('routingForm');
 const policy = ref<RoutingPolicy>(
   JSON.parse(JSON.stringify(data.value?.policy ?? { groups: [] }))
 );
@@ -253,6 +280,14 @@ function itemKey(item: RoutingGroup | RoutingRule) {
 function openInvalidGroup(event: Event) {
   const group = (event.target as HTMLElement).closest('details');
   if (group) group.open = true;
+}
+
+function setGroupsOpen(open: boolean) {
+  routingForm.value
+    ?.querySelectorAll<HTMLDetailsElement>(':scope > details')
+    .forEach((group) => {
+      group.open = open;
+    });
 }
 
 function addGroup() {

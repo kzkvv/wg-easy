@@ -336,6 +336,8 @@
     "unavailable": "The routing service is disabled for this instance.",
     "firewallEnabled": "Clear per-client firewall settings before adding routing assignments.",
     "group": "Group",
+    "collapseAll": "Collapse all",
+    "expandAll": "Expand all",
     "name": "Name",
     "defaultExit": "Default exit",
     "clients": "Clients",
