@@ -14,6 +14,9 @@ RUN pnpm install
 COPY src ./
 RUN pnpm build
 
+FROM docker.io/library/node:krypton-alpine@sha256:06d7adf3e0ef61a13f1d28682726366f97a15aa1888c934d3ecec86c33918b53 AS build-awg
+WORKDIR /app
+
 # renovate: datasource=github-releases depName=amnezia-vpn/amneziawg-tools
 ARG AWGTOOLS_BRANCH=v3.1.20260812
 # renovate: datasource=github-tags depName=amnezia-vpn/amneziawg-go
@@ -51,11 +54,11 @@ COPY --from=build-libsql /app/node_modules /app/server/node_modules
 COPY --from=build /app/cli/cli.sh /usr/local/bin/cli
 RUN chmod +x /usr/local/bin/cli
 # Copy amneziawg-go
-COPY --from=build /app/amneziawg-go/amneziawg-go /usr/bin/amneziawg-go
+COPY --from=build-awg /app/amneziawg-go/amneziawg-go /usr/bin/amneziawg-go
 RUN chmod +x /usr/bin/amneziawg-go
 # Copy amneziawg-tools
-COPY --from=build /app/amneziawg-tools/src/wg /usr/bin/awg
-COPY --from=build /app/amneziawg-tools/src/wg-quick/linux.bash /usr/bin/awg-quick
+COPY --from=build-awg /app/amneziawg-tools/src/wg /usr/bin/awg
+COPY --from=build-awg /app/amneziawg-tools/src/wg-quick/linux.bash /usr/bin/awg-quick
 RUN chmod +x /usr/bin/awg /usr/bin/awg-quick
 
 # Install Linux packages

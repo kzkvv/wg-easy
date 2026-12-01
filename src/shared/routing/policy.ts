@@ -1,0 +1,150 @@
+import { createHash } from 'node:crypto';
+import { isIP } from 'node:net';
+import { domainToASCII } from 'node:url';
+
+import { z } from 'zod';
+
+const legacyPolicyMark = '0x776702';
+const peerMarkBase = 0x80000000;
+
+export function routingPeerMark(peerId: number | undefined) {
+  return peerId === undefined
+    ? legacyPolicyMark
+    : '0x' + (peerMarkBase + peerId).toString(16);
+}
+export const routingRequestMaxBytes = 4_000_000;
+
+const exits = z.enum(['NL', 'BY']);
+const ruleKind = z.enum(['domain', 'suffix', 'mask', 'regex', 'ip', 'any']);
+
+export function asCidr(value: string) {
+  const [address, prefix, ...extra] = value.split('/');
+  if (!address || extra.length) return null;
+  const family = isIP(address);
+  if (!family) return null;
+  const max = family === 4 ? 32 : 128;
+  if (prefix === undefined) return address + '/' + max;
+  if (!/^\d{1,3}$/.test(prefix) || Number(prefix) > max) return null;
+  return address + '/' + Number(prefix);
+}
+
+function validRuleValue(rule: {
+  kind: z.infer<typeof ruleKind>;
+  value: string;
+}) {
+  const { kind, value } = rule;
+  switch (kind) {
+    case 'any':
+      return value === '';
+    case 'ip':
+      return asCidr(value) !== null;
+    case 'domain':
+    case 'suffix': {
+      if (/[\s\\/?#%@:*]/.test(value)) return false;
+      const domain = domainToASCII(value.replace(/^\./, '').replace(/\.$/, ''));
+      return (
+        domain.length <= 253 &&
+        domain
+          .split('.')
+          .every((label) =>
+            /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label)
+          )
+      );
+    }
+    case 'mask':
+      return /^[a-zA-Z0-9*?.-]+$/.test(value);
+    case 'regex':
+      // sing-box validates the expression using Go's regex syntax.
+      return value.length > 0;
+  }
+}
+
+const rule = z
+  .strictObject({
+    kind: ruleKind,
+    value: z.string().trim().max(253),
+    exit: exits,
+    network: z.enum(['any', 'tcp', 'udp']),
+    port: z.number().int().min(1).max(65535).nullable(),
+  })
+  .refine(validRuleValue, { path: ['value'], message: 'Invalid match value' });
+
+const groupFields = {
+  name: z.string().trim().min(1).max(80),
+  defaultExit: exits,
+  rules: z.array(rule).max(100),
+};
+
+const adminGroup = z.strictObject({
+  ...groupFields,
+  clients: z.array(z.number().int().positive()).max(256),
+});
+
+const runtimeGroup = z.strictObject({
+  ...groupFields,
+  sources: z
+    .array(z.string().refine((address) => isIP(address) > 0))
+    .min(1)
+    .max(512),
+});
+
+function distinct<T>(values: T[]) {
+  return new Set(values).size === values.length;
+}
+
+export const routingPolicySchema = z
+  .strictObject({ groups: z.array(adminGroup).max(24) })
+  .refine((data) => distinct(data.groups.flatMap((group) => group.clients)), {
+    path: ['groups'],
+    message: 'Each client can belong to only one routing group',
+  });
+
+export const routingRequestSchema = z
+  .strictObject({
+    version: z.literal(1),
+    revision: z.string().regex(/^[a-f0-9]{64}$/),
+    groups: z.array(runtimeGroup).max(24),
+    policy: routingPolicySchema.optional(),
+    sourcePeers: z
+      .record(
+        z.string().refine((address) => isIP(address) > 0),
+        z
+          .number()
+          .int()
+          .positive()
+          .max(peerMarkBase - 1)
+      )
+      .optional(),
+  })
+  .refine((data) => distinct(data.groups.flatMap((group) => group.sources)), {
+    path: ['groups'],
+    message: 'Each source address can belong to only one routing group',
+  })
+  .refine(
+    ({ groups, sourcePeers }) => {
+      if (!sourcePeers) return true;
+      const sources = groups.flatMap((group) => group.sources);
+      return (
+        sources.length === Object.keys(sourcePeers).length &&
+        sources.every((source) => Object.hasOwn(sourcePeers, source))
+      );
+    },
+    {
+      path: ['sourcePeers'],
+      message: 'Source peer IDs must cover exactly the assigned addresses',
+    }
+  );
+
+export type RoutingPolicy = z.infer<typeof routingPolicySchema>;
+export type RoutingGroup = RoutingPolicy['groups'][number];
+export type RoutingRule = RoutingGroup['rules'][number];
+export type RoutingRequest = z.infer<typeof routingRequestSchema>;
+
+export function routingRevision(
+  groups: RoutingRequest['groups'],
+  sourcePeers: RoutingRequest['sourcePeers']
+) {
+  // Snapshots from before peer-specific marking used only the group list.
+  const input = sourcePeers ? { groups, sourcePeers } : groups;
+  return createHash('sha256').update(JSON.stringify(input)).digest('hex');
+}

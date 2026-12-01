@@ -153,6 +153,11 @@ Endpoint = ${formatEndpoint(userConfig.host, userConfig.port)}`;
     return exec(`${wgExecutable}-quick down ${infName}`);
   },
 
+  listInterfaces: async () => {
+    const interfaces = await exec(`${wgExecutable} show interfaces`);
+    return interfaces.trim().split(/\s+/).filter(Boolean);
+  },
+
   restart: (infName: string) => {
     return exec(
       `${wgExecutable}-quick down ${infName}; ${wgExecutable}-quick up ${infName}`

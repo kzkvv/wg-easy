@@ -330,5 +330,40 @@
     "disableCookiesDescription": "Do not answer handshakes with cookie messages when under load. Only affects this side of the tunnel",
     "mtuNote": "Values depend on the MTU",
     "obfuscationParameters": "AmneziaWG Obfuscation Parameters"
+  },
+  "routing": {
+    "title": "Routing",
+    "unavailable": "The routing service is disabled for this instance.",
+    "firewallEnabled": "Clear per-client firewall settings before adding routing assignments.",
+    "group": "Group",
+    "collapseAll": "Collapse all",
+    "expandAll": "Expand all",
+    "name": "Name",
+    "defaultExit": "Default exit",
+    "clients": "Clients",
+    "disabled": "disabled",
+    "order": "Rules run from top to bottom. Drag a rule to reorder it.",
+    "match": "Match",
+    "value": "Value",
+    "protocol": "Protocol",
+    "port": "Port",
+    "exit": "Exit",
+    "dragRule": "Reorder rule {position}",
+    "removeRule": "Remove rule",
+    "addRule": "Add rule",
+    "addGroup": "Add group",
+    "removeGroup": "Remove group",
+    "applying": "Applying rules…",
+    "applied": "Rules applied.",
+    "pending": "Rules saved. The routing service has yet to acknowledge them.",
+    "failed": "Could not apply routing rules.",
+    "kinds": {
+      "domain": "Domain",
+      "suffix": "Domain suffix",
+      "mask": "Domain mask",
+      "regex": "Domain regular expression",
+      "ip": "IP or CIDR",
+      "any": "Any"
+    }
   }
 }
