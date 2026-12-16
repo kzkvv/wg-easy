@@ -3,6 +3,7 @@ import { createError, getValidatedRouterParams } from 'h3';
 import Database from '#server/utils/Database';
 import WireGuard from '#server/utils/WireGuard';
 import { definePermissionEventHandler } from '#server/utils/handler';
+import { assertRoutingPeerSources } from '#server/utils/routingPolicy';
 import { validateZod } from '#server/utils/types';
 import { ClientGetSchema } from '#db/repositories/client/types';
 
@@ -31,7 +32,12 @@ export default definePermissionEventHandler(
       });
     }
 
-    await WireGuard.saveConfig(() => Database.clients.toggle(clientId, true));
+    await WireGuard.saveConfig(async () => {
+      const current = await Database.clients.get(clientId);
+      if (current)
+        await assertRoutingPeerSources({ ...current, enabled: true });
+      return Database.clients.toggle(clientId, true);
+    });
     return { success: true };
   }
 );

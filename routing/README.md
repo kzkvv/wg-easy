@@ -55,12 +55,21 @@ unassigned clients use their configured server directly. Connections without
 usable DNS or hostname information can still match IP rules.
 Regular expressions use the sing-box Go regex syntax.
 
+For a site-to-site peer, group rules also cover source prefixes in its Server
+Allowed IPs. The peer must have working return routes for those prefixes.
+An overlapping source owned by a different peer is rejected during routing or
+peer configuration changes.
+
 The companion confirms a revision after checking its configuration and opening
 its listeners. It saves the last applied policy and retries recovery if the
 WireGuard interface is still starting. If a replacement is rejected, previously
 assigned peers can keep their last applied rules. The companion can restart
 the proxy with those rules while the latest request is missing or unreadable.
-If publishing the status fails, the companion retries it while forwarding traffic.
+If wg-easy restarts with a missing or unreadable desired request, it rebuilds
+the last applied policy using the current WireGuard peers. During a policy
+switch, previously assigned sources remain protected until the companion has
+committed the replacement. If publishing the status fails, the companion
+retries it while forwarding traffic.
 Routing exclusions follow the active WireGuard subnet after an interface restart.
 
 The WireGuard process installs its ingress guard before enabling the interface.

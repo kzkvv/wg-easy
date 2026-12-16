@@ -1,8 +1,8 @@
-import { isIP } from 'node:net';
 import { domainToASCII } from 'node:url';
 import {
   asCidr,
   routingPeerMark,
+  sourceFamily,
   type RoutingRequest,
   type RoutingRule,
 } from './policy.ts';
@@ -59,7 +59,7 @@ export function renderSingBox(
       group.rules.some((rule) => rule.exit === 'BY')
   );
   const inbounds = [4, 6].flatMap((family) => {
-    if (!clients.some((address) => isIP(address) === family)) return [];
+    if (!clients.some((address) => sourceFamily(address) === family)) return [];
     return [
       {
         type: 'tproxy',
@@ -148,11 +148,14 @@ export type InterfaceAddress = {
 export function renderNft(
   request: RoutingRequest,
   inbound: string,
-  networks: InterfaceAddress[]
+  networks: InterfaceAddress[],
+  previous?: RoutingRequest
 ) {
   const clients = request.groups.flatMap((group) => group.sources);
+  const previousSources =
+    previous?.groups.flatMap((group) => group.sources) ?? [];
   const active = ([4, 6] as const).filter((family) =>
-    clients.some((address) => isIP(address) === family)
+    clients.some((address) => sourceFamily(address) === family)
   );
   const sets: string[] = [];
   const redirect: string[] = [];
@@ -160,7 +163,9 @@ export function renderNft(
   for (const family of active) {
     const ip = family === 4 ? 'ip' : 'ip6';
     const addressType = family === 4 ? 'ipv4_addr' : 'ipv6_addr';
-    const sources = clients.filter((address) => isIP(address) === family);
+    const sources = clients.filter(
+      (address) => sourceFamily(address) === family
+    );
     const match =
       'iifname "' + inbound + '" ' + ip + ' saddr . meta mark @peers' + family;
     const peers = sources.map(
@@ -180,7 +185,7 @@ export function renderNft(
         family +
         ' { type ' +
         addressType +
-        ' . mark; elements = { ' +
+        ' . mark; flags interval; elements = { ' +
         peers.join(', ') +
         ' }; }'
     );
@@ -204,6 +209,36 @@ export function renderNft(
       guard.push(excluded);
     }
     redirect.push(match + ' meta l4proto { tcp, udp }' + reroute);
+    guard.push(match + ' drop');
+  }
+  for (const source of previousSources) {
+    const family = sourceFamily(source);
+    const protocol = family === 4 ? 'ip' : 'ip6';
+    const match =
+      'iifname "' +
+      inbound +
+      '" ' +
+      protocol +
+      ' saddr ' +
+      source +
+      ' meta mark ' +
+      routingPeerMark(previous?.sourcePeers?.[source]);
+    // The old sources may stop being captured while the new proxy starts.
+    // Keep them blocked until the new snapshot has been committed.
+    for (const subnet of networks.filter(
+      (entry) => entry.family === (family === 4 ? 'inet' : 'inet6')
+    )) {
+      guard.push(
+        match +
+          ' ' +
+          protocol +
+          ' daddr ' +
+          subnet.local +
+          '/' +
+          subnet.prefixlen +
+          ' return'
+      );
+    }
     guard.push(match + ' drop');
   }
   return [

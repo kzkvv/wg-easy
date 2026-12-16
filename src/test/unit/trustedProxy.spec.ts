@@ -52,7 +52,7 @@ describe('trusted request helpers', () => {
       host: 'wg-easy:51821',
       'x-forwarded-host': 'vpn.example.com:8443, wg-easy:51821',
       'x-forwarded-for': '198.51.100.25',
-      'x-forwarded-proto': 'https, http',
+      'x-forwarded-proto': 'HTTPS, http',
     });
 
     expect(getTrustedRequestIP(event, ['10.0.0.0/8'])).toBe('198.51.100.25');
@@ -65,7 +65,7 @@ describe('trusted request helpers', () => {
     expect(event.req.headers.get('x-forwarded-host')).toBe(
       'vpn.example.com:8443, wg-easy:51821'
     );
-    expect(event.req.headers.get('x-forwarded-proto')).toBe('https, http');
+    expect(event.req.headers.get('x-forwarded-proto')).toBe('HTTPS, http');
   });
 
   test('returns undefined when no request address is available', () => {

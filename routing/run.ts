@@ -9,6 +9,7 @@ import {
   routingRequestMaxBytes,
   routingRequestSchema,
   routingRevision,
+  sourceFamily,
   type RoutingRequest,
 } from './policy.ts';
 import {
@@ -75,9 +76,12 @@ function verifySources(request: RoutingRequest, networks: InterfaceAddress[]) {
     );
   }
   for (const source of request.groups.flatMap((group) => group.sources)) {
+    // Delegated prefixes are checked against the peer configuration by wg-easy.
+    // The host addresses in old and new snapshots must still belong to wg0.
+    if (source.includes('/')) continue;
     if (
       networks.some((address) => address.local === source) ||
-      !allowed.check(source, isIP(source) === 4 ? 'ipv4' : 'ipv6')
+      !allowed.check(source, sourceFamily(source) === 4 ? 'ipv4' : 'ipv6')
     ) {
       throw new Error(
         'An assigned source address is outside the WireGuard client networks'
@@ -97,7 +101,7 @@ function ensureRouting(request: RoutingRequest) {
   if (usesBy) addresses(by);
 
   for (const family of [4, 6]) {
-    if (!sources.some((source) => isIP(source) === family)) continue;
+    if (!sources.some((source) => sourceFamily(source) === family)) continue;
     const prefix = '-' + family;
     const all = family === 4 ? '0.0.0.0/0' : '::/0';
     if (!routingFamilies.has(family)) {
@@ -210,7 +214,9 @@ async function startBox(request: RoutingRequest) {
 
   const sources = request.groups.flatMap((group) => group.sources);
   const ports = ([4, 6] as const)
-    .filter((family) => sources.some((source) => isIP(source) === family))
+    .filter((family) =>
+      sources.some((source) => sourceFamily(source) === family)
+    )
     .map((family) => proxyPorts[family]);
   for (let attempt = 0; attempt < 40; attempt++) {
     if (child.exitCode !== null || child.signalCode !== null) {
@@ -295,28 +301,36 @@ async function readRequest(name: string) {
 async function apply(request: RoutingRequest) {
   const networks = addresses(inbound);
   verifySources(request, networks);
-  const nextNft = renderNft(request, inbound, networks);
-  const file = runtimePath(request);
   const previous = applied;
+  const nextNft = renderNft(request, inbound, networks);
+  const transitionNft = previous
+    ? renderNft(request, inbound, networks, previous)
+    : nextNft;
+  const file = runtimePath(request);
   let switched = false;
   try {
     await writeFile(file, JSON.stringify(renderSingBox(request, dns, by)), {
       mode: 0o600,
     });
     command('sing-box', ['check', '-c', file]);
-    command('nft', ['--check', '-f', '-'], nextNft);
+    command('nft', ['--check', '-f', '-'], transitionNft);
     ensureRouting(request);
 
     // Stop the previous policy before its listeners can receive newly marked
     // sources. The independent ingress guard protects the transition.
     switched = true;
     await stopBox();
-    command('nft', ['-f', '-'], nextNft);
+    command('nft', ['-f', '-'], transitionNft);
     if (request.groups.length) await startBox(request);
     await writeRecord('applied.json', request);
     applied = request;
-    appliedNft = nextNft;
-    appliedNetworks = JSON.stringify(networks);
+    appliedNft = transitionNft;
+    appliedNetworks = undefined;
+    try {
+      refreshCapture(request);
+    } catch (error) {
+      console.error('Could not release transition protection', error);
+    }
   } catch (error) {
     if (switched) {
       await stopBox();
@@ -424,10 +438,15 @@ while (!closing) {
       }
     }
   }
-  if (applied?.groups.length && Date.now() >= networkCheckAt) {
+  if (applied && Date.now() >= networkCheckAt) {
     networkCheckAt = Date.now() + 2000;
     try {
       refreshCapture(applied);
+      // The app may have started before this namespace had a router table.
+      // Its temporary protection can go once the last applied capture is live.
+      if (request?.revision === applied.revision) {
+        command('nft', ['destroy', 'table', 'inet', 'wg_easy_bootstrap']);
+      }
     } catch (error) {
       console.error('Could not refresh routing capture rules', error);
     }

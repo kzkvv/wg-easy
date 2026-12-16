@@ -56,29 +56,33 @@ for alias in client-a client-b; do
   connect_fixture_peer "$alias" "$id"
 done
 
-dc exec -T fs sh -ec '
-  ip link add wg-by type wireguard
-  ip addr add 10.215.99.2/30 dev wg-by
-  umask 077
-  wg genkey >/tmp/fs.key
-  wg set wg-by listen-port 51920 private-key /tmp/fs.key
-  ip link set wg-by up
-  nft add table ip lab_nat
-  nft "add chain ip lab_nat postrouting { type nat hook postrouting priority srcnat; }"
-  nft add rule ip lab_nat postrouting iifname wg-by oifname eth0 masquerade
-'
-fs_public=$(dc exec -T fs wg show wg-by public-key)
-dc exec -T wg-easy sh -ec '
-  ip link add wg-by type wireguard
-  ip addr add 10.215.99.1/30 dev wg-by
-  umask 077
-  wg genkey >/tmp/vps.key
-  wg set wg-by private-key /tmp/vps.key peer "$1" allowed-ips 0.0.0.0/0 endpoint 172.29.219.3:51920
-  ip link set wg-by up
-' sh "$fs_public"
-vps_public=$(dc exec -T wg-easy wg show wg-by public-key)
-dc exec -T fs wg set wg-by peer "$vps_public" allowed-ips 10.215.99.1/32
-
+connect_by_exit() {
+  dc exec -T fs sh -ec '
+    ip link del wg-by 2>/dev/null || true
+    nft destroy table ip lab_nat
+    ip link add wg-by type wireguard
+    ip addr add 10.215.99.2/30 dev wg-by
+    umask 077
+    wg genkey >/tmp/fs.key
+    wg set wg-by listen-port 51920 private-key /tmp/fs.key
+    ip link set wg-by up
+    nft add table ip lab_nat
+    nft "add chain ip lab_nat postrouting { type nat hook postrouting priority srcnat; }"
+    nft add rule ip lab_nat postrouting iifname wg-by oifname eth0 masquerade
+  '
+  fs_public=$(dc exec -T fs wg show wg-by public-key)
+  dc exec -T wg-easy sh -ec '
+    ip link add wg-by type wireguard
+    ip addr add 10.215.99.1/30 dev wg-by
+    umask 077
+    wg genkey >/tmp/vps.key
+    wg set wg-by private-key /tmp/vps.key peer "$1" allowed-ips 0.0.0.0/0 endpoint 172.29.219.3:51920
+    ip link set wg-by up
+  ' sh "$fs_public"
+  vps_public=$(dc exec -T wg-easy wg show wg-by public-key)
+  dc exec -T fs wg set wg-by peer "$vps_public" allowed-ips 10.215.99.1/32
+}
+connect_by_exit
 a=$(cat "$scratch/client-a.id")
 b=$(cat "$scratch/client-b.id")
 jq -nc --argjson a "$a" --argjson b "$b" '
@@ -158,6 +162,94 @@ for fault in missing malformed; do
     '.status.revision == $revision and .status.state == "applied"' >/dev/null
   printf 'The last applied proxy recovers with a %s request\n' "$fault"
 done
+
+# The previous proxy's recovery is insufficient if the gateway cannot
+# restart or republishes an empty policy when the desired request is lost.
+for fault in missing malformed; do
+  dc exec -T router sh -ec '
+    test -s /policy/applied.json
+    mv /policy/request.json /policy/request.saved
+    if test "$1" = malformed; then printf "{\n" >/policy/request.json; fi
+  ' sh "$fault"
+  dc stop router
+  docker restart -t 2 "$(dc ps -q wg-easy)" >/dev/null
+  base=http://$(dc port wg-easy 51821)
+  for attempt in $(seq 1 15); do
+    if curl -fsS --max-time 1 "$base/api/auth/methods" >/dev/null 2>&1 &&
+      dc exec -T wg-easy wg show wg0 listen-port >/dev/null 2>&1; then break; fi
+    sleep 1
+  done
+  curl -fsS --max-time 2 "$base/api/auth/methods" >/dev/null
+  dc exec -T wg-easy wg show wg0 listen-port >/dev/null
+  dc exec -T wg-easy cat /policy/request.json | jq -e --arg revision "$revision" '
+    .revision == $revision and (.groups | length == 2)
+  ' >/dev/null
+  connect_by_exit
+  dc up -d --no-deps --force-recreate router
+  dc exec -T client-a wg-quick down /tmp/client.conf
+  connect_fixture_peer client-a "$a"
+  for attempt in $(seq 1 12); do
+    seen=$(dc exec -T client-a curl -fsS --max-time 2 http://172.29.219.4/ 2>/dev/null || true)
+    if test "$seen" = 172.29.219.3; then break; fi
+    test -z "$seen"
+    sleep 1
+  done
+  test "$seen" = 172.29.219.3
+  printf 'Restarting wg-easy restores the last applied exit with a %s request\n' "$fault"
+done
+dc exec -T client-b wg-quick down /tmp/client.conf
+connect_fixture_peer client-b "$b"
+
+# A rejected revision cannot unassign one peer while rejecting another group's rule.
+cp "$scratch/policy.json" "$scratch/before-rejected-removal.json"
+active_revision=$revision
+jq '.groups[0].clients = [] |
+  .groups[1].rules += [{kind:"regex", value:"(?<=a)b", exit:"BY", network:"any", port:null}]' \
+  "$scratch/before-rejected-removal.json" >"$scratch/policy.json"
+apply_policy error
+dc exec -T router cat /policy/applied.json | jq -e --arg active "$active_revision" '
+  .revision == $active
+' >/dev/null
+test "$(dc exec -T client-a curl -fsS --max-time 6 http://172.29.219.4/)" = 172.29.219.3
+mv "$scratch/before-rejected-removal.json" "$scratch/policy.json"
+apply_policy
+printf 'A rejected removal preserves the active BY assignment\n'
+
+# A validated candidate also needs to keep the old guard if committing its
+# snapshot fails after the candidate takes over the transparent listeners.
+dc exec -T router sh -ec 'mv /policy/applied.json /policy/applied.saved; mkdir /policy/applied.json'
+cp "$scratch/policy.json" "$scratch/before-commit-failure.json"
+jq '.groups[0].clients = []' "$scratch/before-commit-failure.json" >"$scratch/policy.json"
+apply_policy error
+test "$(dc exec -T client-a curl -fsS --max-time 6 http://172.29.219.4/)" = 172.29.219.3
+dc exec -T router sh -ec 'rmdir /policy/applied.json; mv /policy/applied.saved /policy/applied.json'
+mv "$scratch/before-commit-failure.json" "$scratch/policy.json"
+apply_policy
+printf 'Failed snapshot commit restores the old capture and exit\n'
+
+# A site-to-site peer carries both its own tunnel IP and a delegated LAN prefix.
+api "$base/api/client/$a" >"$scratch/client-a-original.json"
+jq '.serverAllowedIps += ["192.0.2.0/24"]' "$scratch/client-a-original.json" >"$scratch/client-a-lan.json"
+api -d @"$scratch/client-a-lan.json" "$base/api/client/$a" >/dev/null
+apply_policy
+dc exec -T wg-easy sh -ec '
+  wg show wg0 allowed-ips | grep -q 192.0.2.0/24
+  ip route replace 192.0.2.0/24 dev wg0
+  iptables -t nat -A POSTROUTING -s 192.0.2.0/24 -o eth0 -j MASQUERADE
+'
+dc exec -T client-a ip addr add 192.0.2.2/32 dev client
+test "$(dc exec -T client-a curl -fsS --interface 192.0.2.2 --max-time 6 http://172.29.219.4/)" = 172.29.219.3
+api "$base/api/client/$b" | jq '.serverAllowedIps += ["192.0.2.128/25"]' >"$scratch/client-b-overlap.json"
+test "$(http_status -d @"$scratch/client-b-overlap.json" "$base/api/client/$b")" = 409
+test "$(dc exec -T client-a curl -fsS --interface 192.0.2.2 --max-time 6 http://172.29.219.4/)" = 172.29.219.3
+api -d @"$scratch/client-a-original.json" "$base/api/client/$a" >/dev/null
+apply_policy
+dc exec -T client-a ip addr del 192.0.2.2/32 dev client
+dc exec -T wg-easy sh -ec '
+  ip route del 192.0.2.0/24 dev wg0
+  iptables -t nat -D POSTROUTING -s 192.0.2.0/24 -o eth0 -j MASQUERADE
+'
+printf 'Delegated LAN traffic uses BY and conflicting source ownership is rejected\n'
 
 # Failure to acknowledge a valid policy must leave it serving traffic.
 dc exec -T router sh -ec 'rm /policy/status.json; mkdir /policy/status.json'

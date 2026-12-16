@@ -19,7 +19,7 @@ const ruleKind = z.enum(['domain', 'suffix', 'mask', 'regex', 'ip', 'any']);
 
 export function asCidr(value: string) {
   const [address, prefix, ...extra] = value.split('/');
-  if (!address || extra.length) return null;
+  if (!address || address.includes('%') || extra.length) return null;
   const family = isIP(address);
   if (!family) return null;
   const max = family === 4 ? 32 : 128;
@@ -27,6 +27,12 @@ export function asCidr(value: string) {
   if (!/^\d{1,3}$/.test(prefix) || Number(prefix) > max) return null;
   return address + '/' + Number(prefix);
 }
+
+export function sourceFamily(source: string) {
+  return isIP(source.split('/')[0] ?? '');
+}
+
+const sourceSchema = z.string().refine((source) => asCidr(source) !== null);
 
 function validRuleValue(rule: {
   kind: z.infer<typeof ruleKind>;
@@ -82,10 +88,7 @@ const adminGroup = z.strictObject({
 
 const runtimeGroup = z.strictObject({
   ...groupFields,
-  sources: z
-    .array(z.string().refine((address) => isIP(address) > 0))
-    .min(1)
-    .max(512),
+  sources: z.array(sourceSchema).min(1).max(512),
 });
 
 function distinct<T>(values: T[]) {
@@ -107,7 +110,7 @@ export const routingRequestSchema = z
     policy: routingPolicySchema.optional(),
     sourcePeers: z
       .record(
-        z.string().refine((address) => isIP(address) > 0),
+        sourceSchema,
         z
           .number()
           .int()
