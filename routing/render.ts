@@ -1,6 +1,10 @@
 import { domainToASCII } from 'node:url';
 import {
   asCidr,
+  fakeIpv4,
+  fakeIpv6,
+  hasDomainAccess,
+  proxySources,
   routingPeerMark,
   sourceFamily,
   type RoutingRequest,
@@ -52,7 +56,7 @@ export function renderSingBox(
   dns: string,
   by: string
 ) {
-  const clients = request.groups.flatMap((group) => group.sources);
+  const clients = proxySources(request);
   const usesBy = request.groups.some(
     (group) =>
       group.defaultExit === 'BY' ||
@@ -69,6 +73,90 @@ export function renderSingBox(
       },
     ];
   });
+  const access = request.access ?? [];
+  const restricted = access.flatMap(({ sources }) =>
+    sources.map((source) => asCidr(source)!)
+  );
+  const dnsRules = access.flatMap(({ sources, deny, allow }) => {
+    const source_ip_cidr = sources.map((source) => asCidr(source)!);
+    return [
+      ...(deny.domains.length
+        ? [
+            {
+              source_ip_cidr,
+              domain: deny.domains,
+              action: 'reject',
+              no_drop: true,
+            },
+          ]
+        : []),
+      // When IP allowances exist, defer the answer's IP check to connection time.
+      ...(allow.domains.length && !allow.ips.length
+        ? [
+            {
+              type: 'logical',
+              mode: 'and',
+              rules: [
+                { source_ip_cidr },
+                { domain: allow.domains, invert: true },
+              ],
+              action: 'reject',
+              no_drop: true,
+            },
+          ]
+        : []),
+    ];
+  });
+  const accessRules = access.flatMap(
+    ({ sources, deny, allow, outsideAllowedIps }) => {
+      const source = {
+        source_ip_cidr: sources.map((address) => asCidr(address)!),
+      };
+      const rejected = [
+        ...(deny.ips.length
+          ? [{ ...source, ip_cidr: deny.ips, action: 'reject', no_drop: true }]
+          : []),
+      ];
+      const checks: Array<Record<string, unknown>> = [...rejected];
+      if (deny.domains.length) {
+        checks.push({
+          ...source,
+          domain: deny.domains,
+          action: 'reject',
+          no_drop: true,
+        });
+      }
+      const allowed = {
+        ...(allow.ips.length ? { ip_cidr: allow.ips } : {}),
+        ...(allow.domains.length ? { domain: allow.domains } : {}),
+      };
+      if (Object.keys(allowed).length) {
+        checks.push({
+          type: 'logical',
+          mode: 'and',
+          rules: [source, { ...allowed, invert: true }],
+          action: 'reject',
+          no_drop: true,
+        });
+      }
+      if (outsideAllowedIps.length) {
+        checks.push({
+          type: 'logical',
+          mode: 'and',
+          rules: [
+            source,
+            { ip_cidr: outsideAllowedIps },
+            ...(allow.domains.length
+              ? [{ domain: allow.domains, invert: true }]
+              : []),
+          ],
+          action: 'reject',
+          no_drop: true,
+        });
+      }
+      return checks;
+    }
+  );
   const rules = request.groups.flatMap((group) => {
     const source_ip_cidr = group.sources.map((address) => asCidr(address)!);
     return [
@@ -91,11 +179,12 @@ export function renderSingBox(
         {
           type: 'fakeip',
           tag: 'fake',
-          inet4_range: '198.18.0.0/15',
-          inet6_range: 'fc00::/18',
+          inet4_range: fakeIpv4,
+          inet6_range: fakeIpv6,
         },
       ],
       rules: [
+        ...dnsRules,
         {
           query_type: ['A', 'AAAA'],
           action: 'route',
@@ -130,9 +219,40 @@ export function renderSingBox(
       default_domain_resolver: 'upstream',
       rules: [
         { port: 53, action: 'hijack-dns' },
+        // Check the managed FakeIP hostname and the exact candidates that will
+        // be dialed before sniffing can supply an untrusted hostname.
+        ...(restricted.length
+          ? [
+              {
+                source_ip_cidr: restricted,
+                action: 'resolve',
+                server: 'upstream',
+              },
+              {
+                type: 'logical',
+                mode: 'and',
+                rules: [
+                  { source_ip_cidr: restricted },
+                  { ip_cidr: ['0.0.0.0/0', '::/0'], invert: true },
+                ],
+                action: 'reject',
+                no_drop: true,
+              },
+            ]
+          : []),
+        ...accessRules,
         { action: 'sniff', sniffer: ['http', 'tls', 'quic'], timeout: '250ms' },
-        { action: 'resolve', server: 'upstream' },
+        {
+          ...(restricted.length
+            ? { source_ip_cidr: restricted, invert: true }
+            : {}),
+          action: 'resolve',
+          server: 'upstream',
+        },
         ...rules,
+        ...(restricted.length
+          ? [{ source_ip_cidr: restricted, action: 'route', outbound: 'NL' }]
+          : []),
         { action: 'reject' },
       ],
     },
@@ -144,6 +264,112 @@ export type InterfaceAddress = {
   local: string;
   prefixlen: number;
 };
+
+function renderDestinationAccess(
+  request: RoutingRequest,
+  inbound: string,
+  previous?: RoutingRequest
+) {
+  const rules: string[] = [];
+  const capture: string[] = [];
+  const late: string[] = [];
+  const routed = new Set(request.groups.flatMap(({ sources }) => sources));
+  const policies = [
+    ...(request.access ?? []).map((rule) => ({ rule, active: true })),
+    ...(previous?.access ?? []).map((rule) => ({ rule, active: false })),
+  ];
+
+  for (const { rule, active } of policies) {
+    for (const family of [4, 6] as const) {
+      const protocol = family === 4 ? 'ip' : 'ip6';
+      const sources = rule.sources.filter(
+        (source) => sourceFamily(source) === family
+      );
+      if (!sources.length) continue;
+      const match =
+        'iifname "' + inbound + '" meta mark ' + routingPeerMark(rule.peerId);
+      const dns = ' meta l4proto { tcp, udp } th dport 53';
+      const fake =
+        ' meta l4proto { tcp, udp } ' +
+        protocol +
+        ' daddr ' +
+        (family === 4 ? fakeIpv4 : fakeIpv6);
+      const denied = rule.deny.ips.filter((ip) => sourceFamily(ip) === family);
+      const allowed = rule.allow.ips.filter(
+        (ip) => sourceFamily(ip) === family
+      );
+      const proxy =
+        hasDomainAccess(rule) || sources.some((source) => routed.has(source));
+      const target = family === 4 ? 'ip to 127.0.0.1:' : 'ip6 to [::1]:';
+      const tproxy =
+        ' tproxy ' +
+        target +
+        proxyPorts[family] +
+        ' meta mark set ' +
+        mark +
+        ' counter accept';
+      for (const source of sources) {
+        const peer = match + ' ' + protocol + ' saddr ' + source;
+        if (denied.length) {
+          const drop =
+            peer + ' ' + protocol + ' daddr { ' + denied.join(', ') + ' } drop';
+          rules.push(drop);
+          late.push(drop);
+        }
+        if (rule.allow.ips.length || rule.allow.domains.length) {
+          const drop =
+            peer +
+            (allowed.length
+              ? ' ' + protocol + ' daddr != { ' + allowed.join(', ') + ' }'
+              : '') +
+            ' drop';
+          // A separate chain per policy would require jumps for every peer.
+          // Inline the exemptions without a terminal return so both the old
+          // and new policies can still be checked in a transition batch.
+          const exempt = proxy ? ' th dport != 53' : '';
+          if (proxy) {
+            const fakeRange = family === 4 ? fakeIpv4 : fakeIpv6;
+            const outside = ' ' + protocol + ' daddr != ' + fakeRange;
+            if (allowed.length) {
+              // nft encodes each address predicate independently; intersect
+              // both the FakeIP exclusion and the explicit IP allow set.
+              rules.push(
+                peer +
+                  ' meta l4proto { tcp, udp }' +
+                  exempt +
+                  outside +
+                  ' ' +
+                  protocol +
+                  ' daddr != { ' +
+                  allowed.join(', ') +
+                  ' } drop'
+              );
+            } else {
+              rules.push(
+                peer + ' meta l4proto { tcp, udp }' + exempt + outside + ' drop'
+              );
+            }
+            rules.push(
+              drop.replace(/ drop$/, ' meta l4proto != { tcp, udp } drop')
+            );
+          } else {
+            rules.push(drop);
+          }
+          late.push(drop);
+        }
+        if (active && hasDomainAccess(rule)) {
+          capture.push(
+            peer + dns + tproxy,
+            peer + dns + ' drop',
+            peer + fake + tproxy,
+            peer + fake + ' drop'
+          );
+        }
+      }
+    }
+  }
+  return { rules, capture, late };
+}
 
 export function renderNft(
   request: RoutingRequest,
@@ -157,8 +383,10 @@ export function renderNft(
   const active = ([4, 6] as const).filter((family) =>
     clients.some((address) => sourceFamily(address) === family)
   );
+  const destination = renderDestinationAccess(request, inbound, previous);
+  const proxyFamilies = new Set(proxySources(request).map(sourceFamily));
   const sets: string[] = [];
-  const redirect: string[] = [];
+  const redirect: string[] = [...destination.capture];
   const guard: string[] = [];
   for (const family of active) {
     const ip = family === 4 ? 'ip' : 'ip6';
@@ -245,11 +473,17 @@ export function renderNft(
     'destroy table inet ' + nftTable,
     'table inet ' + nftTable + ' {',
     ...sets,
+    'chain destination_access { type filter hook prerouting priority mangle - 1; policy accept;',
+    ...destination.rules,
+    '}',
     'chain capture { type filter hook prerouting priority mangle; policy accept;',
     ...redirect,
     '}',
+    'chain translated_access { type filter hook prerouting priority dstnat + 5; policy accept;',
+    ...destination.late,
+    '}',
     'chain protect { type filter hook input priority -1; policy accept;',
-    ...active.map(
+    ...([...proxyFamilies] as (4 | 6)[]).map(
       (family) =>
         'meta mark != ' +
         mark +

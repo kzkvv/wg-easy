@@ -17,11 +17,19 @@ import { routingRevision } from './policy.ts';
 const source = 'fd8d:219:77::2';
 const groups = [{ name: 'IPv6', defaultExit: 'NL', rules: [], sources: [source] }];
 const sourcePeers = { [source]: 7 };
+const access = [{
+  peerId: 7,
+  sources: [source],
+  deny: { domains: ['denied.example'], ips: ['fd00:ab::/64'] },
+  allow: { domains: ['allowed.example'], ips: ['fd00::/8'] },
+  outsideAllowedIps: ['0.0.0.0/0', '2001:db8::/32'],
+}];
 writeFileSync('/policy/request.json', JSON.stringify({
   version: 1,
-  revision: routingRevision(groups, sourcePeers),
+  revision: routingRevision(groups, sourcePeers, access),
   groups,
   sourcePeers,
+  access,
 }));
 POLICY
 node run.ts &
@@ -33,6 +41,8 @@ for attempt in $(seq 1 10); do
 done
 grep -q '"state":"applied"' /policy/status.json
 ss -H -ltnpe 'sport = :17891' | grep -q 'v6only:0'
+nft list chain inet wg_easy_routing destination_access | grep -F 'ip6 daddr fd00:ab::/64 drop'
+nft list chain inet wg_easy_routing destination_access | grep -F 'ip6 daddr != fd00::/8 drop'
 
 # A connection refusal also fails the test. The running socket must be
 # protected by the guard, which drops the SYN for both address families.

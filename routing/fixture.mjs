@@ -11,7 +11,14 @@ dns.on('message', (query, remote) => {
   const isA = query.readUInt16BE(end - 4) === 1;
   const reply = Buffer.from(question);
   reply.writeUInt16BE(0x8180, 2);
-  reply.writeUInt16BE(isA ? 1 : 0, 6);
+  const name = [];
+  for (let cursor = 12; query[cursor];) {
+    const length = query[cursor++];
+    name.push(query.toString('ascii', cursor, cursor + length));
+    cursor += length;
+  }
+  const multiple = name.join('.') === 'mixed.by';
+  reply.writeUInt16BE(isA ? (multiple ? 2 : 1) : 0, 6);
   reply.writeUInt16BE(0, 8);
   reply.writeUInt16BE(0, 10);
   const answer = Buffer.from([
@@ -29,8 +36,15 @@ dns.on('message', (query, remote) => {
     4,
     ...ip,
   ]);
+  const addresses = [answer];
+  if (multiple) {
+    // The second address is outside the allowlist. It must not be a dial candidate.
+    const extra = Buffer.from(answer);
+    extra[extra.length - 1] = 250;
+    addresses.push(extra);
+  }
   dns.send(
-    isA ? Buffer.concat([reply, answer]) : reply,
+    isA ? Buffer.concat([reply, ...addresses]) : reply,
     remote.port,
     remote.address
   );

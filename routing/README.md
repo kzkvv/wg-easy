@@ -43,6 +43,23 @@ PR, run the following from that checkout with the public GitHub login:
   WireGuard. Group policies only process TCP and UDP traffic that enters through
   the configured WireGuard interface.
 
+## Client destination access
+
+In a client's editor, **Destination access** accepts individual IPv4 or IPv6
+addresses, CIDRs, and exact DNS names. A matching deny wins. A nonempty allow
+list requires a match after the deny check. Leaving both lists empty preserves
+the existing path. Lists are independent of routing-group membership and use
+the same policy volume. The legacy Per-Client Firewall remains a separate mode.
+
+Domain entries identify names resolved through this gateway's DNS. For an IP
+connection without a managed hostname, put the IP or CIDR in the policy to
+apply the same restriction. A DNS name can resolve to a shared public IP,
+so a domain deny is distinct from denying that IP. Explicit proxy IP checks use
+the resolved connection candidates. If any candidate matches a deny, or falls
+outside an IP-only allowance, the connection is rejected before the exit is
+selected. A pending policy change blocks affected peers until the companion
+applies it. Check the applied status in the editor.
+
 ## Policy behavior
 
 Open **Admin → Routing**. Assign each peer to one group. Rules are evaluated in

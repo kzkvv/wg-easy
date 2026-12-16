@@ -6,6 +6,10 @@ import { BlockList, isIP } from 'node:net';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 import {
+  accessPendingChain,
+  accessPendingTable,
+  proxySources,
+  requestSources,
   routingRequestMaxBytes,
   routingRequestSchema,
   routingRevision,
@@ -75,7 +79,7 @@ function verifySources(request: RoutingRequest, networks: InterfaceAddress[]) {
       address.family === 'inet' ? 'ipv4' : 'ipv6'
     );
   }
-  for (const source of request.groups.flatMap((group) => group.sources)) {
+  for (const source of requestSources(request)) {
     // Delegated prefixes are checked against the peer configuration by wg-easy.
     // The host addresses in old and new snapshots must still belong to wg0.
     if (source.includes('/')) continue;
@@ -92,7 +96,7 @@ function verifySources(request: RoutingRequest, networks: InterfaceAddress[]) {
 
 const routingFamilies = new Set<number>();
 function ensureRouting(request: RoutingRequest) {
-  const sources = request.groups.flatMap((group) => group.sources);
+  const sources = proxySources(request);
   const usesBy = request.groups.some(
     (group) =>
       group.defaultExit === 'BY' ||
@@ -212,7 +216,7 @@ async function startBox(request: RoutingRequest) {
     child.once('error', reject);
   });
 
-  const sources = request.groups.flatMap((group) => group.sources);
+  const sources = proxySources(request);
   const ports = ([4, 6] as const)
     .filter((family) =>
       sources.some((source) => sourceFamily(source) === family)
@@ -288,7 +292,11 @@ async function readRequest(name: string) {
     const request = routingRequestSchema.parse(
       JSON.parse(await file.readFile('utf8'))
     );
-    const hash = routingRevision(request.groups, request.sourcePeers);
+    const hash = routingRevision(
+      request.groups,
+      request.sourcePeers,
+      request.access
+    );
     if (hash !== request.revision) {
       throw new Error('Routing revision does not match the policy');
     }
@@ -321,7 +329,7 @@ async function apply(request: RoutingRequest) {
     switched = true;
     await stopBox();
     command('nft', ['-f', '-'], transitionNft);
-    if (request.groups.length) await startBox(request);
+    if (proxySources(request).length) await startBox(request);
     await writeRecord('applied.json', request);
     applied = request;
     appliedNft = transitionNft;
@@ -336,7 +344,7 @@ async function apply(request: RoutingRequest) {
       await stopBox();
       if (previous && appliedNft) {
         command('nft', ['-f', '-'], appliedNft);
-        if (previous.groups.length) await startBox(previous);
+        if (proxySources(previous).length) await startBox(previous);
       }
     }
     throw error;
@@ -412,7 +420,8 @@ while (!closing) {
       retryAt = 0;
       pendingStatus = { revision: request.revision, state: 'applied' };
     } else if (
-      applied?.groups.length &&
+      applied &&
+      proxySources(applied).length &&
       (!processBox ||
         processBox.exitCode !== null ||
         processBox.signalCode !== null)
@@ -444,14 +453,41 @@ while (!closing) {
       refreshCapture(applied);
       // The app may have started before this namespace had a router table.
       // Its temporary protection can go once the last applied capture is live.
-      if (request?.revision === applied.revision) {
-        command('nft', ['destroy', 'table', 'inet', 'wg_easy_bootstrap']);
-      }
     } catch (error) {
       console.error('Could not refresh routing capture rules', error);
     }
   }
-  await flushStatus();
+  let canReport = true;
+  if (
+    applied &&
+    request?.revision === applied.revision &&
+    appliedNetworks !== undefined
+  ) {
+    try {
+      command('nft', ['destroy', 'table', 'inet', 'wg_easy_bootstrap']);
+      command(
+        'nft',
+        ['-f', '-'],
+        'add table inet ' +
+          accessPendingTable +
+          '\n' +
+          'destroy chain inet ' +
+          accessPendingTable +
+          ' ' +
+          accessPendingChain(applied.revision) +
+          '\n'
+      );
+    } catch (error) {
+      canReport = false;
+      console.error('Could not release startup or access protection', error);
+    }
+  } else if (
+    pendingStatus?.state === 'applied' &&
+    appliedNetworks === undefined
+  ) {
+    canReport = false;
+  }
+  if (canReport) await flushStatus();
   await sleep(1000);
 }
 await stopBox();

@@ -3,13 +3,24 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
-import { containsCidr, normalizeCidr } from 'cidr-tools';
+import {
+  containsCidr,
+  excludeCidr,
+  mergeCidr,
+  normalizeCidr,
+} from 'cidr-tools';
 import { createError } from 'h3';
 
 import Database from '#server/utils/Database';
 import { WG_ENV } from '#server/utils/config';
 import {
+  accessDestination,
+  accessPendingChain,
+  accessPendingTable,
   asCidr,
+  proxySources,
+  requestSources,
+  type DestinationAccess,
   sourceFamily,
   routingPeerMark,
   routingRevision,
@@ -73,7 +84,8 @@ async function readRequest(name: string) {
     const request = routingRequestSchema.nullable().parse(await readJson(name));
     if (
       request &&
-      routingRevision(request.groups, request.sourcePeers) !== request.revision
+      routingRevision(request.groups, request.sourcePeers, request.access) !==
+        request.revision
     ) {
       throw new Error('Routing revision does not match the policy');
     }
@@ -170,40 +182,72 @@ async function runtimeRequest(
     byId.set(peerId, sources);
   }
   const sourcePeers: Record<string, number> = {};
+  const sourcesForPeer = (id: number) => {
+    const candidates = byId.get(id) ?? [];
+    return candidates.filter((source) => {
+      if (rejectOverlap && hasOverlappingOwner(owners, source, id)) {
+        throw createError({
+          statusCode: 409,
+          statusMessage:
+            'A routing client has a source network shared with another WireGuard peer',
+        });
+      }
+      const cidr = asCidr(source)!;
+      const covered = candidates.some(
+        (other) =>
+          other !== source &&
+          other.includes('/') &&
+          (asCidr(other) === cidr || containsCidr(asCidr(other)!, cidr))
+      );
+      if (!covered) sourcePeers[source] = id;
+      return !covered;
+    });
+  };
   const groups = wg.firewallEnabled
     ? []
     : policy.groups.flatMap(({ clients, ...group }) => {
-        const sources = clients.flatMap((id) => {
-          const candidates = byId.get(id) ?? [];
-          return candidates.filter((source) => {
-            if (rejectOverlap && hasOverlappingOwner(owners, source, id)) {
-              throw createError({
-                statusCode: 409,
-                statusMessage:
-                  'A routing client has a source network shared with another WireGuard peer',
-              });
-            }
-            const cidr = asCidr(source)!;
-            const covered = candidates.some(
-              (other) =>
-                other !== source &&
-                other.includes('/') &&
-                (asCidr(other) === cidr || containsCidr(asCidr(other)!, cidr))
-            );
-            if (!covered) sourcePeers[source] = id;
-            return !covered;
-          });
-        });
+        const sources = clients.flatMap(sourcesForPeer);
         return sources.length ? [{ ...group, sources }] : [];
       });
+  const access = (policy.access ?? []).flatMap(({ clientId, allow, deny }) => {
+    if (!allow.length && !deny.length) return [];
+    const sources = sourcesForPeer(clientId);
+    if (!sources.length) return [];
+    const allowed = compileAccessMatches(allow);
+    return [
+      {
+        peerId: clientId,
+        sources,
+        deny: compileAccessMatches(deny),
+        allow: allowed,
+        // sing-box matches an IP predicate if any resolved address matches. A
+        // complement match vetoes a mixed DNS answer with an unapproved address.
+        outsideAllowedIps: allowed.ips.length
+          ? excludeCidr(['0.0.0.0/0', '::/0'], allowed.ips)
+          : [],
+      },
+    ];
+  });
 
   return routingRequestSchema.parse({
     version: 1,
-    revision: routingRevision(groups, sourcePeers),
+    revision: routingRevision(groups, sourcePeers, access),
     groups,
     sourcePeers,
+    ...(access.length ? { access } : {}),
     policy,
   });
+}
+
+function compileAccessMatches(entries: string[]) {
+  const ips: string[] = [];
+  const domains = new Set<string>();
+  for (const value of entries) {
+    const match = accessDestination(value);
+    if (match?.cidr) ips.push(normalizeCidr(match.cidr));
+    if (match?.domain) domains.add(match.domain);
+  }
+  return { ips: mergeCidr(ips), domains: [...domains].sort() };
 }
 
 export async function assertRoutingPeerSources(change: PeerSourceConfig) {
@@ -223,7 +267,7 @@ async function installIngressGuard(
   if (!/^[a-zA-Z0-9_.-]{1,15}$/.test(wg.name)) {
     throw new Error('Invalid routing interface name');
   }
-  const sources = request.groups.flatMap((group) => group.sources);
+  const sources = request.groups.flatMap(({ sources }) => sources);
   const peerMaps: string[] = [];
   const capture: string[] = [];
   const forward: string[] = [];
@@ -335,13 +379,118 @@ function applyNft(rules: string[]) {
   }
 }
 
+function pendingAccessSources(): string[] {
+  const result = spawnSync(
+    'nft',
+    ['-j', 'list', 'table', 'inet', accessPendingTable],
+    {
+      encoding: 'utf8',
+      timeout: 10000,
+    }
+  );
+  if (result.status !== 0) {
+    if (result.stderr?.includes('No such file or directory')) return [];
+    throw new Error(
+      result.stderr?.trim() || 'Could not read the pending access barrier'
+    );
+  }
+  type Element = string | { prefix: { addr: string; len: number } };
+  const { nftables } = JSON.parse(result.stdout) as {
+    nftables: Array<{ chain?: { name: string }; set?: { elem?: Element[] } }>;
+  };
+  if (!nftables.some(({ chain }) => chain?.name.startsWith('pending_')))
+    return [];
+  return nftables.flatMap(({ set }) =>
+    (set?.elem ?? []).map((element) =>
+      typeof element === 'string'
+        ? element
+        : element.prefix.addr + '/' + element.prefix.len
+    )
+  );
+}
+
+async function installAccessBarrier(
+  next: RoutingRequest,
+  prior: Array<RoutingRequest | null>,
+  owners: PeerSource[],
+  startup = false
+) {
+  const wg = await Database.interfaces.get();
+  const effective = new Map(
+    (next.access ?? []).map((rule) => [rule.peerId, rule])
+  );
+  const changed = new Set<number>();
+  for (const snapshot of prior) {
+    const previous = new Map(
+      (snapshot?.access ?? []).map((rule) => [rule.peerId, rule])
+    );
+    for (const id of new Set([...effective.keys(), ...previous.keys()])) {
+      if (
+        JSON.stringify(effective.get(id)) !== JSON.stringify(previous.get(id))
+      ) {
+        changed.add(id);
+      }
+    }
+  }
+  if (startup) for (const id of effective.keys()) changed.add(id);
+  // Publication can overtake release of a previously committed snapshot.
+  // Move its still-pending sources to the new revision instead of orphaning them.
+  const pending = mergeCidr([
+    ...pendingAccessSources(),
+    ...owners
+      .filter(({ peerId }) => changed.has(peerId))
+      .map(({ source }) => asCidr(source)!),
+  ]);
+  if (!pending.length) return;
+  const sets: string[] = [];
+  const rules: string[] = [];
+  for (const [family, protocol, type] of [
+    [4, 'ip', 'ipv4_addr'],
+    [6, 'ip6', 'ipv6_addr'],
+  ] as const) {
+    const addresses = pending.filter(
+      (source) => sourceFamily(source) === family
+    );
+    if (!addresses.length) continue;
+    sets.push(
+      'set blocked' +
+        family +
+        ' { type ' +
+        type +
+        '; flags interval; elements = { ' +
+        addresses.join(', ') +
+        ' }; }'
+    );
+    rules.push(
+      'iifname "' +
+        wg.name +
+        '" ' +
+        protocol +
+        ' saddr @blocked' +
+        family +
+        ' drop'
+    );
+  }
+  applyNft([
+    'destroy table inet ' + accessPendingTable,
+    'table inet ' + accessPendingTable + ' {',
+    ...sets,
+    'chain ' +
+      accessPendingChain(next.revision) +
+      ' { type filter hook prerouting priority mangle - 6; policy accept;',
+    ...rules,
+    '}',
+    '}',
+  ]);
+}
+
 async function installBootstrapGuard(
   applied: RoutingRequest | null,
   owners: PeerSource[],
   blockAll: boolean
 ) {
   const wg = await Database.interfaces.get();
-  const sources = applied?.groups.flatMap((group) => group.sources) ?? [];
+  const sources = applied ? proxySources(applied) : [];
   const rules = sources.flatMap((source) => {
     const family = sourceFamily(source);
     const protocol = family === 4 ? 'ip' : 'ip6';
@@ -385,6 +534,13 @@ async function installBootstrapGuard(
   applyNft([
     'destroy table inet wg_easy_bootstrap',
     'table inet wg_easy_bootstrap {',
+    ...(blockAll
+      ? [
+          'chain input_guard { type filter hook input priority -2; policy accept;',
+          'iifname "' + wg.name + '" drop',
+          '}',
+        ]
+      : []),
     'chain forward_guard { type filter hook forward priority -2; policy accept;',
     ...rules,
     '}',
@@ -420,6 +576,14 @@ export function refreshRoutingPolicy<T>(
       (await Database.clients.getAllPublic({})).map((peer) => peer.id)
     );
     const cleaned = {
+      ...state.policy,
+      ...(state.policy.access
+        ? {
+            access: state.policy.access.filter(({ clientId }) =>
+              peers.has(clientId)
+            ),
+          }
+        : {}),
       groups: state.policy.groups.map((group) => ({
         ...group,
         clients: group.clients.filter((id) => peers.has(id)),
@@ -436,11 +600,10 @@ export function refreshRoutingPolicy<T>(
         owners.map(({ source, peerId }) => [source, peerId])
       );
       for (const request of [state.desired, state.applied, next]) {
-        for (const group of request?.groups ?? []) {
-          for (const source of group.sources) {
-            if (old.get(source) !== current.get(source))
-              pendingPeerChanges.add(source);
-          }
+        if (!request) continue;
+        for (const source of requestSources(request)) {
+          if (old.get(source) !== current.get(source))
+            pendingPeerChanges.add(source);
         }
       }
       for (const source of new Set([...old.keys(), ...current.keys()])) {
@@ -451,8 +614,22 @@ export function refreshRoutingPolicy<T>(
     if (state.blockAll || (!sync && state.applied)) {
       await installBootstrapGuard(state.applied, owners, state.blockAll);
     }
+    const pendingOwners = sync ? [...previousOwners, ...owners] : owners;
+    await installAccessBarrier(
+      next,
+      [state.applied, state.desired],
+      pendingOwners,
+      !sync
+    );
     await installIngressGuard(next, owners);
-    if (!state.blockAll) await writeJson('request.json', next);
+    const accessInUse = Boolean(
+      next.access?.length ||
+      state.applied?.access?.length ||
+      state.desired?.access?.length
+    );
+    if (!state.blockAll && !accessInUse) await writeJson('request.json', next);
+    // Do not release a changed access policy while previous WireGuard owners
+    // are still in the kernel.
     if (sync) {
       await sync();
       await installIngressGuard(next, owners, false);
@@ -460,6 +637,7 @@ export function refreshRoutingPolicy<T>(
       pendingPeerMarks.clear();
       peerSyncPending = false;
     }
+    if (!state.blockAll && accessInUse) await writeJson('request.json', next);
     return result;
   };
   return directory ? serialized(refresh) : refresh();
@@ -491,7 +669,9 @@ export async function getRoutingPolicy() {
   };
 }
 
-export function saveRoutingPolicy(policy: RoutingPolicy) {
+function updateRoutingPolicy(
+  update: (previous: RoutingPolicy, knownClients: Set<number>) => RoutingPolicy
+) {
   if (!directory) {
     throw createError({
       statusCode: 409,
@@ -500,19 +680,24 @@ export function saveRoutingPolicy(policy: RoutingPolicy) {
   }
   return serialized(async () => {
     requireSyncedPeers();
-    const [wg, peers] = await Promise.all([
+    const [wg, peers, state] = await Promise.all([
       Database.interfaces.get(),
       Database.clients.getAllPublic({}),
+      loadPolicy(),
     ]);
-    const assigned = policy.groups.flatMap((group) => group.clients);
+    const ids = new Set(peers.map((peer) => peer.id));
+    const policy = update(state.policy, ids);
+    const assigned = [
+      ...policy.groups.flatMap((group) => group.clients),
+      ...(policy.access ?? []).map(({ clientId }) => clientId),
+    ];
     if (wg.firewallEnabled && assigned.length) {
       throw createError({
         statusCode: 409,
         statusMessage:
-          'Per-client firewall and routing assignments cannot be active together',
+          'Per-client firewall cannot be combined with routing assignments or destination lists',
       });
     }
-    const ids = new Set(peers.map((peer) => peer.id));
     if (assigned.some((id) => !ids.has(id))) {
       throw createError({
         statusCode: 400,
@@ -522,18 +707,49 @@ export function saveRoutingPolicy(policy: RoutingPolicy) {
     const owners = await liveSources();
     const next = await runtimeRequest(policy, owners, true);
     checkRequestSize(next);
-    const state = await loadPolicy();
-    // Install fail-closed protection for new assignments before publication.
-    // The previous capture remains usable with the same live peer marks.
     const previous = await runtimeRequest(state.policy, owners);
+    await installAccessBarrier(next, [state.desired, state.applied], owners);
     await installIngressGuard(next, owners, false);
     try {
       await writeJson('request.json', next);
     } catch (error) {
       await installIngressGuard(previous, owners, false);
+      if (state.desired?.revision === state.applied?.revision) {
+        applyNft(['destroy table inet ' + accessPendingTable]);
+      } else {
+        await installAccessBarrier(previous, [state.applied], owners);
+      }
       throw error;
     }
     return { revision: next.revision };
+  });
+}
+
+export function saveRoutingPolicy(policy: RoutingPolicy) {
+  return updateRoutingPolicy((previous) => ({
+    ...previous,
+    groups: policy.groups,
+  }));
+}
+
+export function saveDestinationAccess(
+  clientId: number,
+  lists: DestinationAccess
+) {
+  return updateRoutingPolicy((previous, ids) => {
+    if (!ids.has(clientId)) {
+      throw createError({ statusCode: 404, statusMessage: 'Client not found' });
+    }
+    const access = (previous.access ?? []).filter(
+      (entry) => entry.clientId !== clientId
+    );
+    if (lists.allow.length || lists.deny.length)
+      access.push({ clientId, ...lists });
+    const normalized = routingPolicySchema.parse({
+      groups: previous.groups,
+      access,
+    });
+    return normalized;
   });
 }
 
@@ -549,15 +765,17 @@ export function updateWithRoutingFirewallGuard<T>(update: () => Promise<T>) {
     if (
       blockAll ||
       policy.groups.some((group) => group.clients.length) ||
+      Boolean(policy.access?.length) ||
       (request &&
         (request.groups.length ||
+          request.access?.length ||
           status?.revision !== request.revision ||
           status.state !== 'applied'))
     ) {
       throw createError({
         statusCode: 409,
         statusMessage:
-          'Clear routing assignments and wait for the routing service before enabling per-client firewall',
+          'Clear routing assignments and destination lists before enabling per-client firewall',
       });
     }
     return update();

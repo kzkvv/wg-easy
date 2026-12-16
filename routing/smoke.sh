@@ -113,7 +113,7 @@ apply_policy() {
 }
 
 lookup() {
-  dc exec -T "$1" dig +time=2 +tries=2 +short "$2" A @172.29.219.4 | grep -E '^[0-9.]+$' | tr -d '\r'
+  dc exec -T "$1" dig +time=2 +tries=2 +short "$2" A "@${3:-172.29.219.4}" | grep -E '^[0-9.]+$' | tr -d '\r'
 }
 assert_exit() {
   address=$(lookup "$1" "$2")
@@ -137,6 +137,122 @@ test "$(dc exec -T client-a curl -fsS --max-time 6 http://172.29.219.4/)" = 172.
 test "$(dc exec -T client-a curl -fsS --max-time 6 http://172.29.219.4:8080/)" = 172.29.219.2
 test "$(printf 'probe\n' | dc exec -T client-a nc -u -w 3 172.29.219.4 80)" = 172.29.219.2
 printf 'TCP port and protocol constraints leave unmatched traffic on NL\n'
+
+# Access policy is separate from BY/NL, and must be enforced on local and
+# forwarded packets as well as all addresses returned to the transparent proxy.
+put_access() {
+  client=$1
+  body=$2
+  revision=$(api -X PUT -d "$body" "$base/api/admin/routing/access/$client" | jq -er .revision)
+  for attempt in $(seq 1 20); do
+    state=$(api "$base/api/admin/routing" | jq -r --arg revision "$revision" '
+      .status | select(.revision == $revision) | .state')
+    if test "$state" = applied; then return; fi
+    if test "$state" = error; then break; fi
+    sleep 1
+  done
+  dc logs router >&2
+  return 1
+}
+assert_blocked() {
+  if dc exec -T "$1" curl -fsS --max-time 2 "$2" >/dev/null 2>&1; then
+    printf '%s unexpectedly accessed %s\n' "$1" "$2" >&2
+    return 1
+  fi
+}
+assert_peer_blocked() {
+  if dc exec -T client-a ping -c 1 -W 2 10.219.77.3 >/dev/null; then
+    printf 'Client A unexpectedly reached the other WireGuard peer\n' >&2
+    return 1
+  fi
+}
+assert_dns_denied() {
+  dns_result=$(dc exec -T "$1" dig +time=2 +tries=1 +noall +comments "$2" A @172.29.219.4)
+  if ! printf '%s\n' "$dns_result" | grep -q 'status: REFUSED'; then
+    printf '%s %s expected REFUSED, got %s\n' "$1" "$2" "$dns_result" >&2
+    return 1
+  fi
+}
+assert_domain_blocked() {
+  destination=$(lookup "$1" "$2" "${3:-172.29.219.4}")
+  test -n "$destination"
+  if dc exec -T "$1" curl -fsS --max-time 2 --resolve "$2:80:$destination" "http://$2/" >/dev/null 2>&1; then
+    printf '%s unexpectedly accessed %s\n' "$1" "$2" >&2
+    return 1
+  fi
+}
+body='{"deny":["10.219.77.0/24","deny.by"],"allow":["172.29.219.0/28","allow.by","10.219.77.1"]}'
+test "$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H 'Content-Type: application/json' \
+  -d "$body" "$base/api/admin/routing/access/$a")" = 401
+test "$(http_status -X PUT -d '{"deny":["256.1.1.1","https://example.test"],"allow":[]}' \
+  "$base/api/admin/routing/access/$a")" = 400
+dc exec -T client-a ip route replace 10.219.77.0/24 dev client
+dc exec -T client-b ip route replace 10.219.77.0/24 dev client
+dc exec -T client-b ping -c 1 -W 2 10.219.77.2 >/dev/null
+put_access "$a" "$body"
+# Direct address access to the gateway is blocked even when explicitly allowed.
+assert_blocked client-a http://10.219.77.1:51821/api/auth/methods
+assert_peer_blocked
+dc exec -T client-b curl -fsS --max-time 3 http://10.219.77.1:51821/api/auth/methods | jq -e . >/dev/null
+assert_exit client-a allow.by 172.29.219.3
+assert_dns_denied client-a deny.by
+assert_domain_blocked client-a mixed.by
+put_access "$a" '{"deny":["172.29.219.4"],"allow":["allow.by"]}'
+# This test deliberately denies the fixture address, which also runs upstream
+# DNS. Query the gateway instead so an intercepted name still reaches the ACL.
+assert_domain_blocked client-a allow.by 10.219.77.1
+assert_blocked client-a http://172.29.219.4/
+put_access "$a" '{"deny":["deny.by"],"allow":["allow.by"]}'
+assert_exit client-a allow.by 172.29.219.3
+assert_blocked client-a http://172.29.219.4/
+assert_dns_denied client-a unknown.by
+put_access "$a" '{"deny":[],"allow":[]}'
+assert_exit client-a home.by 172.29.219.3
+cp "$scratch/policy.json" "$scratch/before-ungrouped-access.json"
+printf '{"groups":[]}\n' >"$scratch/policy.json"
+apply_policy
+put_access "$a" '{"deny":["10.219.77.0/24","deny.by"],"allow":[]}'
+test "$(dc exec -T client-a curl -fsS --max-time 6 http://172.29.219.4/)" = 172.29.219.2
+assert_peer_blocked
+assert_exit client-a allow.by 172.29.219.2
+assert_dns_denied client-a deny.by
+
+# Emulate the sidecar stopping after committing applied.json but before
+# removing the pending guard. A newer group edit must adopt that guard.
+dc stop router
+dc exec -T wg-easy nft -f - <<NFT
+destroy table inet wg_easy_access_pending
+table inet wg_easy_access_pending {
+  set blocked4 { type ipv4_addr; flags interval; elements = { 10.219.77.2 }; }
+  chain pending_$revision { type filter hook prerouting priority mangle - 6; policy accept;
+    iifname "wg0" ip saddr @blocked4 drop
+  }
+}
+NFT
+assert_blocked client-a http://172.29.219.4/
+jq --argjson peer "$b" '
+  .groups = [{name:"Control",clients:[$peer],defaultExit:"NL",rules:[]}]
+' "$scratch/policy.json" >"$scratch/superseding.json"
+mv "$scratch/superseding.json" "$scratch/policy.json"
+superseding=$(api -X PUT -d @"$scratch/policy.json" "$base/api/admin/routing" | jq -er .revision)
+test "$superseding" != "$revision"
+dc exec -T wg-easy nft list chain inet wg_easy_access_pending "pending_$superseding" >/dev/null
+dc start router
+for attempt in $(seq 1 20); do
+  if api "$base/api/admin/routing" | jq -e --arg rev "$superseding" '
+    .status.revision == $rev and .status.state == "applied"
+  ' >/dev/null; then break; fi
+  sleep 1
+done
+api "$base/api/admin/routing" | jq -e --arg rev "$superseding" '
+  .status.revision == $rev and .status.state == "applied"
+' >/dev/null
+test "$(dc exec -T client-a curl -fsS --max-time 6 http://172.29.219.4/)" = 172.29.219.2
+assert_peer_blocked
+put_access "$a" '{"deny":[],"allow":[]}'
+mv "$scratch/before-ungrouped-access.json" "$scratch/policy.json"
+apply_policy
+printf 'Destination lists protect gateway, peer and proxy traffic with or without a routing group\n'
 
 # A policy read failure must not prevent restarting the last applied proxy.
 for fault in missing malformed; do

@@ -34,6 +34,65 @@ export function sourceFamily(source: string) {
 
 const sourceSchema = z.string().refine((source) => asCidr(source) !== null);
 
+export function accessDestination(value: string) {
+  const cidr = asCidr(value);
+  if (cidr) return { cidr };
+  if (/[\s\\/?#%@:*]/.test(value)) return null;
+  const domain = domainToASCII(value.replace(/\.$/, '')).toLowerCase();
+  if (
+    isIP(domain) ||
+    domain.length > 253 ||
+    !domain
+      .split('.')
+      .every((label) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))
+  )
+    return null;
+  return { domain };
+}
+
+const accessEntry = z
+  .string()
+  .trim()
+  .min(1)
+  .max(253)
+  .refine((value) => accessDestination(value) !== null, {
+    message: 'routing.access.invalidEntry',
+  });
+const accessFields = {
+  deny: z.array(accessEntry).max(128),
+  allow: z.array(accessEntry).max(128),
+};
+export const destinationAccessSchema = z.strictObject(accessFields);
+export type DestinationAccess = z.infer<typeof destinationAccessSchema>;
+
+const accessIp = z.array(
+  z.string().refine((source) => asCidr(source) !== null)
+);
+const accessMatch = z.strictObject({
+  domains: z.array(
+    z
+      .string()
+      .max(253)
+      .refine((value) => accessDestination(value)?.domain === value)
+  ),
+  ips: accessIp,
+});
+const runtimeAccess = z.strictObject({
+  peerId: z
+    .number()
+    .int()
+    .positive()
+    .max(peerMarkBase - 1),
+  sources: z.array(sourceSchema).min(1).max(512),
+  deny: accessMatch,
+  allow: accessMatch,
+  outsideAllowedIps: accessIp,
+});
+
+export function hasDomainAccess(policy: z.infer<typeof runtimeAccess>) {
+  return policy.deny.domains.length > 0 || policy.allow.domains.length > 0;
+}
+
 function validRuleValue(rule: {
   kind: z.infer<typeof ruleKind>;
   value: string;
@@ -96,7 +155,25 @@ function distinct<T>(values: T[]) {
 }
 
 export const routingPolicySchema = z
-  .strictObject({ groups: z.array(adminGroup).max(24) })
+  .strictObject({
+    groups: z.array(adminGroup).max(24),
+    access: z
+      .array(
+        z.strictObject({
+          clientId: z.number().int().positive(),
+          ...accessFields,
+        })
+      )
+      .max(512)
+      .optional(),
+  })
+  .refine(
+    (data) => distinct((data.access ?? []).map(({ clientId }) => clientId)),
+    {
+      path: ['access'],
+      message: 'Each client can have only one destination policy',
+    }
+  )
   .refine((data) => distinct(data.groups.flatMap((group) => group.clients)), {
     path: ['groups'],
     message: 'Each client can belong to only one routing group',
@@ -108,6 +185,7 @@ export const routingRequestSchema = z
     revision: z.string().regex(/^[a-f0-9]{64}$/),
     groups: z.array(runtimeGroup).max(24),
     policy: routingPolicySchema.optional(),
+    access: z.array(runtimeAccess).max(512).optional(),
     sourcePeers: z
       .record(
         sourceSchema,
@@ -124,12 +202,20 @@ export const routingRequestSchema = z
     message: 'Each source address can belong to only one routing group',
   })
   .refine(
-    ({ groups, sourcePeers }) => {
-      if (!sourcePeers) return true;
-      const sources = groups.flatMap((group) => group.sources);
+    ({ groups, sourcePeers, access }) => {
+      if (!sourcePeers) return !access?.length;
+      const sources = new Set([
+        ...groups.flatMap((group) => group.sources),
+        ...(access ?? []).flatMap((rule) => rule.sources),
+      ]);
       return (
-        sources.length === Object.keys(sourcePeers).length &&
-        sources.every((source) => Object.hasOwn(sourcePeers, source))
+        sources.size === Object.keys(sourcePeers).length &&
+        [...sources].every((source) => Object.hasOwn(sourcePeers, source)) &&
+        distinct((access ?? []).map(({ peerId }) => peerId)) &&
+        distinct((access ?? []).flatMap(({ sources }) => sources)) &&
+        (access ?? []).every((rule) =>
+          rule.sources.every((source) => sourcePeers[source] === rule.peerId)
+        )
       );
     },
     {
@@ -145,9 +231,53 @@ export type RoutingRequest = z.infer<typeof routingRequestSchema>;
 
 export function routingRevision(
   groups: RoutingRequest['groups'],
-  sourcePeers: RoutingRequest['sourcePeers']
+  sourcePeers: RoutingRequest['sourcePeers'],
+  access?: RoutingRequest['access']
 ) {
   // Snapshots from before peer-specific marking used only the group list.
-  const input = sourcePeers ? { groups, sourcePeers } : groups;
+  const input = access?.length
+    ? {
+        groups,
+        sourcePeers,
+        access: access.map(
+          ({ peerId, sources, deny, allow, outsideAllowedIps }) => [
+            peerId,
+            sources,
+            [deny.domains, deny.ips],
+            [allow.domains, allow.ips],
+            outsideAllowedIps,
+          ]
+        ),
+      }
+    : sourcePeers
+      ? { groups, sourcePeers }
+      : groups;
   return createHash('sha256').update(JSON.stringify(input)).digest('hex');
+}
+
+export function requestSources(request: RoutingRequest) {
+  return [
+    ...new Set([
+      ...request.groups.flatMap(({ sources }) => sources),
+      ...(request.access ?? []).flatMap(({ sources }) => sources),
+    ]),
+  ];
+}
+
+export function proxySources(request: RoutingRequest) {
+  return [
+    ...new Set([
+      ...request.groups.flatMap(({ sources }) => sources),
+      ...(request.access ?? [])
+        .filter(hasDomainAccess)
+        .flatMap(({ sources }) => sources),
+    ]),
+  ];
+}
+
+export const fakeIpv4 = '198.18.0.0/15';
+export const fakeIpv6 = 'fc00::/18';
+export const accessPendingTable = 'wg_easy_access_pending';
+export function accessPendingChain(revision: string) {
+  return 'pending_' + revision;
 }

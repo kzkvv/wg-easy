@@ -332,6 +332,15 @@
     "obfuscationParameters": "AmneziaWG Obfuscation Parameters"
   },
   "routing": {
+    "access": {
+      "invalidEntry": "Enter an IP address, CIDR, or exact DNS name.",
+      "title": "Destination access",
+      "deny": "Denied destinations",
+      "allow": "Allowed destinations",
+      "description": "IPv4, IPv6, CIDR, or exact DNS names. Denials apply first.",
+      "allowDescription": "Leave empty to allow all remaining destinations. Domain rules use the gateway DNS.",
+      "legacyFirewall": "Destination lists are available when Per-Client Firewall is disabled."
+    },
     "title": "Routing",
     "unavailable": "The routing service is disabled for this instance.",
     "firewallEnabled": "Clear per-client firewall settings before adding routing assignments.",
