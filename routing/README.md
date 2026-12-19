@@ -77,6 +77,20 @@ Allowed IPs. The peer must have working return routes for those prefixes.
 An overlapping source owned by a different peer is rejected during routing or
 peer configuration changes.
 
+The group editor and client lists save against the document version they opened.
+If another editor saves first, the server returns a conflict and leaves the
+local draft intact. Copy your changes before reloading the current policy.
+Edits made while a save is in flight remain unsaved. Use **Refresh status**
+after a timeout or temporary error to check the submitted version without
+saving again.
+
+API clients can send the `policyVersion` returned by `GET /api/admin/routing`
+in the `X-Routing-Policy-Version` header on either PUT. A stale version returns
+HTTP 409. Each successful PUT returns the new `policyVersion` and the runtime
+`revision`. Older scripts that omit the header still write unconditionally.
+Changes that leave the runtime rules intact, such as renaming an empty group,
+still update the recovery snapshot without restarting the routing process.
+
 The companion confirms a revision after checking its configuration and opening
 its listeners. It saves the last applied policy and retries recovery if the
 WireGuard interface is still starting. If a replacement is rejected, previously

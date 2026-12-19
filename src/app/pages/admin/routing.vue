@@ -10,6 +10,7 @@
     >
       <p v-if="data.firewallEnabled">{{ t('routing.firewallEnabled') }}</p>
       <p v-if="statusMessage" role="status">{{ statusMessage }}</p>
+      <p v-if="dirty" role="status">{{ t('routing.unsaved') }}</p>
       <div v-if="policy.groups.length" class="flex justify-end gap-2">
         <BaseSecondaryButton
           type="button"
@@ -212,7 +213,7 @@
       <div class="flex flex-wrap gap-2">
         <FormPrimaryActionField
           type="submit"
-          :disabled="saving"
+          :disabled="!canSave"
           :label="t('form.save')"
         />
         <BaseSecondaryButton
@@ -222,6 +223,15 @@
         >
           <IconsPlus class="h-4 w-4" aria-hidden="true" />
           {{ t('routing.addGroup') }}
+        </BaseSecondaryButton>
+        <BaseSecondaryButton
+          v-if="canRefresh || checking"
+          type="button"
+          class="gap-2 rounded-lg"
+          :disabled="checking"
+          @click="refreshStatus"
+        >
+          {{ t('routing.refreshStatus') }}
         </BaseSecondaryButton>
       </div>
     </form>
@@ -244,19 +254,28 @@ import type {
 } from '#shared/routing/policy';
 
 const { t } = useI18n();
-const { data, refresh } = await useFetch('/api/admin/routing');
+const { data } = await useFetch('/api/admin/routing');
 const routingForm = useTemplateRef<HTMLFormElement>('routingForm');
 const policy = ref<RoutingPolicy>(
   JSON.parse(JSON.stringify(data.value?.policy ?? { groups: [] }))
 );
 const kinds = ['domain', 'suffix', 'mask', 'regex', 'ip', 'any'] as const;
-const saving = ref(false);
-const message = ref('');
+const { canSave, canRefresh, checking, dirty, message, refreshStatus, save } =
+  useRoutingEditor(
+    () => ({ groups: policy.value.groups }),
+    data.value?.policyVersion,
+    (body, headers) =>
+      $fetch('/api/admin/routing', { method: 'PUT', body, headers, retry: 0 }),
+    (signal) => $fetch('/api/admin/routing', { signal, retry: 0 }),
+    (key) => t('routing.' + key)
+  );
 const statusMessage = computed(() => {
   const status = data.value?.status;
   return (
     message.value ||
-    (status?.state === 'error' ? (status.message ?? t('routing.failed')) : '')
+    (!dirty.value && status?.state === 'error'
+      ? (status.message ?? t('routing.failed'))
+      : '')
   );
 });
 const keys = new WeakMap<RoutingGroup | RoutingRule, number>();
@@ -389,35 +408,6 @@ function drop(event: DragEvent, group: RoutingGroup) {
   const from = group.rules.indexOf(origin.rule);
   const index = insertionIndex(event);
   move(group, from, index - Number(from < index));
-}
-
-async function save() {
-  saving.value = true;
-  message.value = t('routing.applying');
-  try {
-    const { revision } = await $fetch('/api/admin/routing', {
-      method: 'PUT',
-      body: policy.value,
-    });
-    for (let attempt = 0; attempt < 20; attempt++) {
-      await new Promise((resolve) => setTimeout(resolve, 500));
-      await refresh();
-      const status = data.value?.status;
-      if (status?.revision === revision) {
-        message.value =
-          status.state === 'applied'
-            ? t('routing.applied')
-            : (status.message ?? t('routing.failed'));
-        return;
-      }
-    }
-    message.value = t('routing.pending');
-  } catch (error) {
-    message.value =
-      error instanceof Error ? error.message : t('routing.failed');
-  } finally {
-    saving.value = false;
-  }
 }
 </script>
 

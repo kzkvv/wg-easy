@@ -364,6 +364,8 @@
     "removeGroup": "Remove group",
     "applying": "Applying rules…",
     "applied": "Rules applied.",
+    "unsaved": "Unsaved changes",
+    "refreshStatus": "Refresh status",
     "pending": "Rules saved. The routing service has yet to acknowledge them.",
     "failed": "Could not apply routing rules.",
     "kinds": {

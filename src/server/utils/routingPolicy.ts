@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
@@ -13,11 +13,13 @@ import { createError } from 'h3';
 
 import Database from '#server/utils/Database';
 import { WG_ENV } from '#server/utils/config';
+import type { RoutingStatus, RoutingWrite } from '#shared/routing/editor';
 import {
   accessDestination,
   accessPendingChain,
   accessPendingTable,
   asCidr,
+  pendingPolicySnapshot,
   proxySources,
   requestSources,
   type DestinationAccess,
@@ -643,35 +645,48 @@ export function refreshRoutingPolicy<T>(
   return directory ? serialized(refresh) : refresh();
 }
 
+function routingPolicyVersion(policy: RoutingPolicy) {
+  return createHash('sha256').update(JSON.stringify(policy)).digest('hex');
+}
+
 export async function getRoutingPolicy() {
-  const [{ policy, blockAll }, peers, wg, status] = await Promise.all([
-    loadPolicy(),
-    Database.clients.getAllPublic({}),
-    Database.interfaces.get(),
-    readJson('status.json').catch(() => null),
-  ]);
+  const [{ policy, blockAll, desired, applied }, peers, wg, rawStatus] =
+    await Promise.all([
+      loadPolicy(),
+      Database.clients.getAllPublic({}),
+      Database.interfaces.get(),
+      readJson('status.json').catch(() => null),
+    ]);
+  let status = rawStatus as RoutingStatus | null;
+  if (blockAll) {
+    status = {
+      revision: '',
+      state: 'error',
+      message: 'No valid routing policy could be recovered',
+    };
+  } else if (
+    status?.state === 'applied' &&
+    desired &&
+    (applied?.revision !== desired.revision ||
+      pendingPolicySnapshot(desired, applied))
+  ) {
+    // The existing acknowledgement belongs to the previous document.
+    status = null;
+  }
   return {
     available: Boolean(directory),
     firewallEnabled: wg.firewallEnabled,
     policy,
+    policyVersion: routingPolicyVersion(policy),
     clients: peers.map(({ id, name, enabled }) => ({ id, name, enabled })),
-    status: (blockAll
-      ? {
-          revision: '',
-          state: 'error',
-          message: 'No valid routing policy could be recovered',
-        }
-      : status) as {
-      revision: string;
-      state: 'applied' | 'error';
-      message?: string;
-    } | null,
+    status,
   };
 }
 
 function updateRoutingPolicy(
-  update: (previous: RoutingPolicy, knownClients: Set<number>) => RoutingPolicy
-) {
+  update: (previous: RoutingPolicy, knownClients: Set<number>) => RoutingPolicy,
+  expectedPolicyVersion?: string
+): Promise<RoutingWrite> {
   if (!directory) {
     throw createError({
       statusCode: 409,
@@ -680,13 +695,22 @@ function updateRoutingPolicy(
   }
   return serialized(async () => {
     requireSyncedPeers();
-    const [wg, peers, state] = await Promise.all([
+    const state = await loadPolicy();
+    if (
+      expectedPolicyVersion !== undefined &&
+      expectedPolicyVersion !== routingPolicyVersion(state.policy)
+    ) {
+      throw createError({
+        statusCode: 409,
+        statusMessage: 'Routing policy changed. Reload it before saving.',
+      });
+    }
+    const [wg, peers] = await Promise.all([
       Database.interfaces.get(),
       Database.clients.getAllPublic({}),
-      loadPolicy(),
     ]);
     const ids = new Set(peers.map((peer) => peer.id));
-    const policy = update(state.policy, ids);
+    const policy = routingPolicySchema.parse(update(state.policy, ids));
     const assigned = [
       ...policy.groups.flatMap((group) => group.clients),
       ...(policy.access ?? []).map(({ clientId }) => clientId),
@@ -721,20 +745,27 @@ function updateRoutingPolicy(
       }
       throw error;
     }
-    return { revision: next.revision };
+    return {
+      revision: next.revision,
+      policyVersion: routingPolicyVersion(policy),
+    };
   });
 }
 
-export function saveRoutingPolicy(policy: RoutingPolicy) {
-  return updateRoutingPolicy((previous) => ({
-    ...previous,
-    groups: policy.groups,
-  }));
+export function saveRoutingPolicy(
+  policy: RoutingPolicy,
+  expectedPolicyVersion?: string
+) {
+  return updateRoutingPolicy(
+    (previous) => ({ ...previous, groups: policy.groups }),
+    expectedPolicyVersion
+  );
 }
 
 export function saveDestinationAccess(
   clientId: number,
-  lists: DestinationAccess
+  lists: DestinationAccess,
+  expectedPolicyVersion?: string
 ) {
   return updateRoutingPolicy((previous, ids) => {
     if (!ids.has(clientId)) {
@@ -745,12 +776,8 @@ export function saveDestinationAccess(
     );
     if (lists.allow.length || lists.deny.length)
       access.push({ clientId, ...lists });
-    const normalized = routingPolicySchema.parse({
-      groups: previous.groups,
-      access,
-    });
-    return normalized;
-  });
+    return { groups: previous.groups, access };
+  }, expectedPolicyVersion);
 }
 
 export function updateWithRoutingFirewallGuard<T>(update: () => Promise<T>) {

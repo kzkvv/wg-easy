@@ -8,6 +8,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import {
   accessPendingChain,
   accessPendingTable,
+  pendingPolicySnapshot,
   proxySources,
   requestSources,
   routingRequestMaxBytes,
@@ -445,6 +446,20 @@ while (!closing) {
         if (processed === request.revision) retryAt = Date.now() + 10000;
         pendingStatus = { revision: request.revision, state: 'error', message };
       }
+    }
+  }
+  // Persist document-only edits without restarting listeners or reapplying rules.
+  const snapshot = pendingPolicySnapshot(request, applied);
+  if (snapshot && !retryAt) {
+    try {
+      await writeRecord('applied.json', snapshot);
+      applied = snapshot;
+      pendingStatus = { revision: snapshot.revision, state: 'applied' };
+    } catch (error) {
+      // Keep the old snapshot and retry the write on the next iteration.
+      const message = errorMessage(error);
+      console.error('Could not update the routing snapshot', message);
+      pendingStatus = { revision: snapshot.revision, state: 'error', message };
     }
   }
   if (applied && Date.now() >= networkCheckAt) {

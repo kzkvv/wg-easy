@@ -22,11 +22,20 @@
         </FormGroup>
         <FormGroup>
           <p v-if="message" role="status">{{ message }}</p>
+          <p v-if="dirty" role="status">{{ t('routing.unsaved') }}</p>
           <FormPrimaryActionField
             type="submit"
             :label="t('form.save')"
-            :disabled="saving"
+            :disabled="!canSave"
           />
+          <BaseSecondaryButton
+            v-if="canRefresh || checking"
+            type="button"
+            :disabled="checking"
+            @click="refreshStatus"
+          >
+            {{ t('routing.refreshStatus') }}
+          </BaseSecondaryButton>
         </FormGroup>
       </FormElement>
     </PanelBody>
@@ -38,55 +47,27 @@ import { $fetch } from '#imports';
 
 const props = defineProps<{ clientId: number }>();
 const { t } = useI18n();
-const { data, refresh } = await useFetch('/api/admin/routing', {
-  key: 'destination-access-' + props.clientId,
+const clientId = props.clientId;
+const { data } = await useFetch('/api/admin/routing', {
+  key: 'destination-access-' + clientId,
 });
-const current = computed(() =>
-  data.value?.policy.access?.find((entry) => entry.clientId === props.clientId)
+const current = data.value?.policy.access?.find(
+  (entry) => entry.clientId === clientId
 );
-const deny = ref<string[]>([]);
-const allow = ref<string[]>([]);
-const saving = ref(false);
-const message = ref('');
-
-watch(
-  current,
-  (lists) => {
-    deny.value = [...(lists?.deny ?? [])];
-    allow.value = [...(lists?.allow ?? [])];
-  },
-  { immediate: true }
-);
-
-async function save() {
-  saving.value = true;
-  message.value = t('routing.applying');
-  try {
-    const { revision } = await $fetch(
-      `/api/admin/routing/access/${props.clientId}`,
-      {
+const deny = ref([...(current?.deny ?? [])]);
+const allow = ref([...(current?.allow ?? [])]);
+const { canSave, canRefresh, checking, dirty, message, refreshStatus, save } =
+  useRoutingEditor(
+    () => ({ deny: deny.value, allow: allow.value }),
+    data.value?.policyVersion,
+    (body, headers) =>
+      $fetch(`/api/admin/routing/access/${clientId}`, {
         method: 'PUT',
-        body: { deny: deny.value, allow: allow.value },
-      }
-    );
-    for (let attempt = 0; attempt < 20; attempt++) {
-      const { status } = await $fetch('/api/admin/routing');
-      if (status?.revision === revision) {
-        await refresh();
-        message.value =
-          status.state === 'applied'
-            ? t('routing.applied')
-            : (status.message ?? t('routing.failed'));
-        return;
-      }
-      await new Promise((resolve) => setTimeout(resolve, 500));
-    }
-    message.value = t('routing.pending');
-  } catch (error) {
-    message.value =
-      error instanceof Error ? error.message : t('routing.failed');
-  } finally {
-    saving.value = false;
-  }
-}
+        body,
+        headers,
+        retry: 0,
+      }),
+    (signal) => $fetch('/api/admin/routing', { signal, retry: 0 }),
+    (key) => t('routing.' + key)
+  );
 </script>

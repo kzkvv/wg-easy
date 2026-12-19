@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { isIP } from 'node:net';
 import { domainToASCII } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 
 import { z } from 'zod';
 
@@ -228,6 +229,21 @@ export type RoutingPolicy = z.infer<typeof routingPolicySchema>;
 export type RoutingGroup = RoutingPolicy['groups'][number];
 export type RoutingRule = RoutingGroup['rules'][number];
 export type RoutingRequest = z.infer<typeof routingRequestSchema>;
+
+// Edits to groups without active clients can leave the running rules unchanged.
+export function pendingPolicySnapshot(
+  desired: RoutingRequest | null | undefined,
+  applied: RoutingRequest | null | undefined
+) {
+  if (
+    !desired?.policy ||
+    desired.revision !== applied?.revision ||
+    isDeepStrictEqual(desired.policy, applied.policy)
+  ) {
+    return undefined;
+  }
+  return desired;
+}
 
 export function routingRevision(
   groups: RoutingRequest['groups'],

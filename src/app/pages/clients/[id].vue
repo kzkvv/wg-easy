@@ -257,6 +257,7 @@
       v-if="
         authStore.userData && hasPermissions(authStore.userData, 'admin', 'any')
       "
+      :key="id"
       :client-id="Number(id)"
       class="mt-4"
     />
