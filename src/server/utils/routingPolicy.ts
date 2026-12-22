@@ -12,6 +12,7 @@ import {
 import { createError } from 'h3';
 
 import Database from '#server/utils/Database';
+import { isInterfaceName } from '#server/utils/interfaceName';
 import { WG_ENV } from '#server/utils/config';
 import type { RoutingStatus, RoutingWrite } from '#shared/routing/editor';
 import {
@@ -312,7 +313,7 @@ async function installIngressGuard(
   includePendingPeers = true
 ) {
   const wg = await Database.interfaces.get();
-  if (!/^[a-zA-Z0-9_.-]{1,15}$/.test(wg.name)) {
+  if (!isInterfaceName(wg.name)) {
     throw new Error('Invalid routing interface name');
   }
   const sources = request.groups.flatMap(({ sources }) => sources);
@@ -460,7 +461,8 @@ function pendingAccessSources(): string[] {
 async function installAccessBarrier(
   next: RoutingRequest,
   prior: Array<RoutingRequest | null>,
-  owners: PeerSource[]
+  owners: PeerSource[],
+  reconcileOwners = false
 ) {
   const wg = await Database.interfaces.get();
   const effective = new Map(
@@ -480,14 +482,29 @@ async function installAccessBarrier(
     }
   }
   // Publication can overtake release of a previously committed snapshot.
-  // Move its still-pending sources to the new revision instead of orphaning them.
+  // Carry staged addresses forward, but after a kernel sync retain them only
+  // where a live owner still has an accepted or proposed access policy.
+  const carried = pendingAccessSources();
+  const liveAccess = new Set(
+    [next, ...prior].flatMap((snapshot) =>
+      (snapshot?.access ?? []).map(({ peerId }) => peerId)
+    )
+  );
+  const liveAccessSources = owners
+    .filter(({ peerId }) => liveAccess.has(peerId))
+    .map(({ source }) => asCidr(source)!);
   const pending = mergeCidr([
-    ...pendingAccessSources(),
+    ...(reconcileOwners
+      ? excludeCidr(carried, excludeCidr(carried, liveAccessSources))
+      : carried),
     ...owners
       .filter(({ peerId }) => changed.has(peerId))
       .map(({ source }) => asCidr(source)!),
   ]);
-  if (!pending.length) return;
+  if (!pending.length) {
+    if (carried.length) applyNft(['destroy table inet ' + accessPendingTable]);
+    return;
+  }
   const sets: string[] = [];
   const rules: string[] = [];
   for (const [family, protocol, type] of [
@@ -554,6 +571,7 @@ async function installBootstrapGuard(
         protocol +
         ' saddr ' +
         source +
+        (id === undefined ? '' : ' meta mark ' + routingPeerMark(id)) +
         ' ' +
         protocol +
         ' daddr != ' +
@@ -579,10 +597,12 @@ async function installBootstrapGuard(
   }
   const accessSources =
     applied?.access?.flatMap(({ peerId, sources }) =>
-      sources.filter((source) =>
+      sources.flatMap((source) =>
         owners.some(
           (owner) => owner.peerId === peerId && owner.source === source
         )
+          ? [{ source, peerId }]
+          : []
       )
     ) ?? [];
   applyNft([
@@ -592,15 +612,17 @@ async function installBootstrapGuard(
       ? [
           'chain ' +
             bootstrapAccessChain(applied.revision) +
-            ' { type filter hook prerouting priority mangle - 6; policy accept;',
+            ' { type filter hook prerouting priority mangle - 4; policy accept;',
           ...accessSources.map(
-            (source) =>
+            ({ source, peerId }) =>
               'iifname "' +
               wg.name +
               '" ' +
               (sourceFamily(source) === 4 ? 'ip' : 'ip6') +
               ' saddr ' +
               source +
+              ' meta mark ' +
+              routingPeerMark(peerId) +
               ' drop'
           ),
           '}',
@@ -690,7 +712,8 @@ export function refreshRoutingPolicy<T>(
     await installAccessBarrier(
       next,
       [state.applied, state.desired],
-      pendingOwners
+      pendingOwners,
+      !sync
     );
     await installIngressGuard(next, owners);
     const accessInUse = Boolean(
@@ -704,6 +727,12 @@ export function refreshRoutingPolicy<T>(
     if (sync) {
       await sync();
       await installIngressGuard(next, owners, false);
+      await installAccessBarrier(
+        next,
+        [state.applied, state.desired],
+        owners,
+        true
+      );
       pendingPeerChanges.clear();
       pendingPeerMarks.clear();
       peerSyncPending = false;
@@ -802,8 +831,8 @@ function updateRoutingPolicy(
     checkRequestSize(next);
     const previous = await runtimeRequest(state.policy, owners);
     await installAccessBarrier(next, [state.desired, state.applied], owners);
-    await installIngressGuard(next, owners, false);
     try {
+      await installIngressGuard(next, owners, false);
       await writeJson('request.json', next);
     } catch (error) {
       await installIngressGuard(previous, owners, false);
@@ -853,7 +882,7 @@ export function updateWithRoutingFirewallGuard<T>(update: () => Promise<T>) {
   if (!directory) return update();
   return serialized(async () => {
     requireSyncedPeers();
-    const { policy, desired: request, blockAll } = await loadPolicy();
+    const { policy, desired: request, applied, blockAll } = await loadPolicy();
     const status = (await readJson('status.json')) as {
       revision?: string;
       state?: string;
@@ -862,9 +891,12 @@ export function updateWithRoutingFirewallGuard<T>(update: () => Promise<T>) {
       blockAll ||
       policy.groups.some((group) => group.clients.length) ||
       Boolean(policy.access?.length) ||
+      applied?.groups.length ||
+      applied?.access?.length ||
       (request &&
         (request.groups.length ||
           request.access?.length ||
+          applied?.revision !== request.revision ||
           status?.revision !== request.revision ||
           status.state !== 'applied'))
     ) {

@@ -308,10 +308,26 @@ function renderDestinationAccess(
       for (const source of sources) {
         const peer = match + ' ' + protocol + ' saddr ' + source;
         if (denied.length) {
-          const drop =
-            peer + ' ' + protocol + ' daddr { ' + denied.join(', ') + ' } drop';
-          rules.push(drop);
-          late.push(drop);
+          const blocked =
+            ' ' + protocol + ' daddr { ' + denied.join(', ') + ' }';
+          if (proxy) {
+            // The proxy checks all resolved addresses. Only managed TCP/UDP
+            // aliases may pass the early check; uncaptured packets still drop.
+            const fakeRange = family === 4 ? fakeIpv4 : fakeIpv6;
+            rules.push(
+              peer +
+                ' meta l4proto { tcp, udp } ' +
+                protocol +
+                ' daddr != ' +
+                fakeRange +
+                blocked +
+                ' drop',
+              peer + ' meta l4proto != { tcp, udp }' + blocked + ' drop'
+            );
+          } else {
+            rules.push(peer + blocked + ' drop');
+          }
+          late.push(peer + blocked + ' drop');
         }
         if (rule.allow.ips.length || rule.allow.domains.length) {
           const drop =

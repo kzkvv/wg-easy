@@ -516,11 +516,19 @@ test "$(http_status -X PUT -d @"$scratch/duplicate.json" "$base/api/admin/routin
 assert_exit client-a exception.by "$by_ip"
 
 # A deleted peer may have its address allocated again before the companion
-# can accept a replacement request. The new, unassigned peer keeps default NL.
+# can accept a replacement request. Its ACL and routing guards must not follow it.
+put_access "$a" '{"deny":["10.219.77.0/24"],"allow":[]}'
 cp "$scratch/policy.json" "$scratch/before-reuse.json"
 jq '.groups[1].rules += [{kind:"regex",value:"(?<=a)b",exit:"BY",network:"any",port:null}]' \
   "$scratch/before-reuse.json" > "$scratch/policy.json"
 apply_policy error
+restart_gateway
+for alias in client-a client-b; do
+  dc exec -T "$alias" wg-quick down /tmp/client.conf
+done
+connect_fixture_peer client-a "$a"
+connect_fixture_peer client-b "$b"
+wait_policy error
 peer_ip() {
   dc exec -T "$1" ip -4 -o address show dev client | awk '{print $4}'
 }
@@ -570,7 +578,7 @@ dc exec -T client-a wg-quick down /tmp/client.conf
 connect_fixture_peer client-a "$replacement"
 test "$(peer_ip client-a)" = "$old_ip"
 test "$(dc exec -T client-a curl -fsS --max-time 6 "$fixture_url/")" = "$nl_ip"
-printf 'Reallocated client IP does not inherit a former routing group\n'
+printf 'Reallocated client IP does not inherit former routing or ACL protection after restart\n'
 
 # Assign the new peer while the guest policy is still invalid. Its marker must
 # also differ from the original peer's marker when both have the same source IP.

@@ -16,26 +16,25 @@ export default definePermissionEventHandler(
       validateZod(ClientGetSchema, event)
     );
 
-    const client = await Database.clients.get(clientId);
-    checkPermissions(client);
-
-    if (
-      client &&
-      client.expiresAt !== null &&
-      new Date() > new Date(client.expiresAt)
-    ) {
-      throw createError({
-        statusCode: 422,
-        statusMessage:
-          'Client is expired. Please update the expiration date first.',
-        message: 'Client is expired. Please update the expiration date first.',
-      });
-    }
-
     await WireGuard.saveConfig(async () => {
-      const current = await Database.clients.get(clientId);
-      if (current)
-        await assertRoutingPeerSources({ ...current, enabled: true });
+      const client = await Database.clients.get(clientId);
+      checkPermissions(client);
+
+      if (
+        client &&
+        client.expiresAt !== null &&
+        new Date() > new Date(client.expiresAt)
+      ) {
+        throw createError({
+          statusCode: 422,
+          statusMessage:
+            'Client is expired. Please update the expiration date first.',
+          message:
+            'Client is expired. Please update the expiration date first.',
+        });
+      }
+
+      if (client) await assertRoutingPeerSources({ ...client, enabled: true });
       return Database.clients.toggle(clientId, true);
     });
     return { success: true };

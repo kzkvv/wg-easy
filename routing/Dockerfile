@@ -4,5 +4,5 @@ WORKDIR /router
 RUN apk add --no-cache iproute2 nftables
 RUN npm install --ignore-scripts --omit=dev --no-package-lock --no-save zod@4.6.7
 COPY --from=sing-box /usr/local/bin/sing-box /usr/local/bin/sing-box
-COPY src/shared/routing/policy.ts routing/render.ts routing/run.ts ./
+COPY src/server/utils/interfaceName.ts src/shared/routing/policy.ts routing/render.ts routing/run.ts ./
 CMD ["node", "run.ts"]

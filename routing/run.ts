@@ -5,6 +5,8 @@ import { mkdir, open, rename, rm, writeFile } from 'node:fs/promises';
 import { BlockList, isIP } from 'node:net';
 import { setTimeout as sleep } from 'node:timers/promises';
 
+import { isInterfaceName } from './interfaceName.ts';
+
 import {
   accessPendingChain,
   accessPendingTable,
@@ -36,11 +38,7 @@ const runtime = '/run/wg-routing';
 const inbound = process.env.ROUTING_WG_INTERFACE ?? 'wg0';
 const by = process.env.ROUTING_BY_INTERFACE ?? 'wg-by';
 const dns = process.env.ROUTING_DNS_SERVER ?? '1.1.1.1';
-if (
-  ![inbound, by].every((name) => /^[a-zA-Z0-9_.-]{1,15}$/.test(name)) ||
-  inbound === by ||
-  !isIP(dns)
-) {
+if (![inbound, by].every(isInterfaceName) || inbound === by || !isIP(dns)) {
   throw new Error('Invalid deployment interfaces or DNS address');
 }
 
