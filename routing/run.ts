@@ -8,8 +8,11 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import {
   accessPendingChain,
   accessPendingTable,
+  bootstrapAccessChain,
+  bootstrapTable,
   pendingPolicySnapshot,
   proxySources,
+  usesByExit,
   requestSources,
   routingRequestMaxBytes,
   routingRequestSchema,
@@ -98,11 +101,7 @@ function verifySources(request: RoutingRequest, networks: InterfaceAddress[]) {
 const routingFamilies = new Set<number>();
 function ensureRouting(request: RoutingRequest) {
   const sources = proxySources(request);
-  const usesBy = request.groups.some(
-    (group) =>
-      group.defaultExit === 'BY' ||
-      group.rules.some((rule) => rule.exit === 'BY')
-  );
+  const usesBy = usesByExit(request);
   if (usesBy) addresses(by);
 
   for (const family of [4, 6]) {
@@ -388,6 +387,7 @@ try {
 
 let restoreAt = 0;
 let networkCheckAt = 0;
+let routeError = false;
 while (!closing) {
   if (!applied && lastApplied && Date.now() >= restoreAt) {
     try {
@@ -466,10 +466,18 @@ while (!closing) {
     networkCheckAt = Date.now() + 2000;
     try {
       refreshCapture(applied);
-      // The app may have started before this namespace had a router table.
-      // Its temporary protection can go once the last applied capture is live.
+      if (usesByExit(applied)) ensureRouting(applied);
+      if (routeError && request?.revision === applied.revision && !retryAt) {
+        pendingStatus = { revision: applied.revision, state: 'applied' };
+      }
+      routeError = false;
     } catch (error) {
-      console.error('Could not refresh routing capture rules', error);
+      routeError = true;
+      const message = errorMessage(error);
+      console.error('Could not reconcile routing interfaces:', message);
+      if (request?.revision === applied.revision && !retryAt) {
+        pendingStatus = { revision: applied.revision, state: 'error', message };
+      }
     }
   }
   let canReport = true;
@@ -479,7 +487,7 @@ while (!closing) {
     appliedNetworks !== undefined
   ) {
     try {
-      command('nft', ['destroy', 'table', 'inet', 'wg_easy_bootstrap']);
+      command('nft', ['destroy', 'table', 'inet', bootstrapTable]);
       command(
         'nft',
         ['-f', '-'],
@@ -495,6 +503,25 @@ while (!closing) {
     } catch (error) {
       canReport = false;
       console.error('Could not release startup or access protection', error);
+    }
+  } else if (applied?.access?.length && appliedNetworks !== undefined) {
+    // Release only the startup barrier backed by this restored ACL snapshot.
+    // The pending guard for changed ACLs stays tied to the desired revision.
+    try {
+      command(
+        'nft',
+        ['-f', '-'],
+        'add table inet ' +
+          bootstrapTable +
+          '\n' +
+          'destroy chain inet ' +
+          bootstrapTable +
+          ' ' +
+          bootstrapAccessChain(applied.revision) +
+          '\n'
+      );
+    } catch (error) {
+      console.error('Could not release restored access protection', error);
     }
   } else if (
     pendingStatus?.state === 'applied' &&

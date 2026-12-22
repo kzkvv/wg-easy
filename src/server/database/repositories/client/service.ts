@@ -173,7 +173,10 @@ export class ClientService {
     return this.#statements.findByIdPublic.execute({ id });
   }
 
-  async create({ name, expiresAt }: ClientCreateType) {
+  async create(
+    { name, expiresAt }: ClientCreateType,
+    validateAllocation?: (peers: (typeof client.$inferSelect)[]) => void
+  ) {
     const privateKey = await wg.generatePrivateKey();
     const publicKey = await wg.getPublicKey(privateKey);
     const preSharedKey = await wg.generatePreSharedKey();
@@ -205,7 +208,7 @@ export class ClientService {
       const ipv6Cidr = parseCidr(clientInterface.ipv6Cidr);
       const ipv6Address = nextIP(6, ipv6Cidr, clients);
 
-      return await tx
+      const added = await tx
         .insert(client)
         .values({
           name,
@@ -233,6 +236,9 @@ export class ClientService {
         })
         .returning({ clientId: client.id })
         .execute();
+      if (validateAllocation)
+        validateAllocation(await tx.query.client.findMany().execute());
+      return added;
     });
   }
 

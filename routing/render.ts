@@ -5,6 +5,7 @@ import {
   fakeIpv6,
   hasDomainAccess,
   proxySources,
+  usesByExit,
   routingPeerMark,
   sourceFamily,
   type RoutingRequest,
@@ -57,11 +58,7 @@ export function renderSingBox(
   by: string
 ) {
   const clients = proxySources(request);
-  const usesBy = request.groups.some(
-    (group) =>
-      group.defaultExit === 'BY' ||
-      group.rules.some((rule) => rule.exit === 'BY')
-  );
+  const usesBy = usesByExit(request);
   const inbounds = [4, 6].flatMap((family) => {
     if (!clients.some((address) => sourceFamily(address) === family)) return [];
     return [

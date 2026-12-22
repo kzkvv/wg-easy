@@ -271,6 +271,13 @@ export function routingRevision(
   return createHash('sha256').update(JSON.stringify(input)).digest('hex');
 }
 
+export function usesByExit({ groups }: RoutingRequest) {
+  return groups.some(
+    ({ defaultExit, rules }) =>
+      defaultExit === 'BY' || rules.some(({ exit }) => exit === 'BY')
+  );
+}
+
 export function requestSources(request: RoutingRequest) {
   return [
     ...new Set([
@@ -294,6 +301,10 @@ export function proxySources(request: RoutingRequest) {
 export const fakeIpv4 = '198.18.0.0/15';
 export const fakeIpv6 = 'fc00::/18';
 export const accessPendingTable = 'wg_easy_access_pending';
+export const bootstrapTable = 'wg_easy_bootstrap';
+export function bootstrapAccessChain(revision: string) {
+  return 'access_' + revision;
+}
 export function accessPendingChain(revision: string) {
   return 'pending_' + revision;
 }

@@ -3,6 +3,7 @@ import { readValidatedBody } from 'h3';
 import Database from '#server/utils/Database';
 import WireGuard from '#server/utils/WireGuard';
 import { definePermissionEventHandler } from '#server/utils/handler';
+import { routingAllocationValidator } from '#server/utils/routingPolicy';
 import { validateZod } from '#server/utils/types';
 import { ClientCreateSchema } from '#db/repositories/client/types';
 
@@ -15,8 +16,11 @@ export default definePermissionEventHandler(
       validateZod(ClientCreateSchema, event)
     );
 
-    const result = await WireGuard.saveConfig(() =>
-      Database.clients.create({ name, expiresAt })
+    const result = await WireGuard.saveConfig(async () =>
+      Database.clients.create(
+        { name, expiresAt },
+        await routingAllocationValidator()
+      )
     );
 
     const clientId = result[0]!.clientId;

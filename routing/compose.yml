@@ -13,7 +13,7 @@ services:
       INIT_PORT: '51820'
       INIT_IPV4_CIDR: 10.219.77.0/24
       INIT_IPV6_CIDR: fd8d:219:77::/64
-      INIT_DNS: 172.29.219.4
+      INIT_DNS: &fixture_ip ${ROUTING_TEST_PREFIX:-172.29.219}.4
       INIT_ALLOWED_IPS: 0.0.0.0/0
       WG_ROUTING_DIR: /policy
     ports:
@@ -32,7 +32,7 @@ services:
       - policy:/policy
     networks:
       lab:
-        ipv4_address: 172.29.219.2
+        ipv4_address: ${ROUTING_TEST_PREFIX:-172.29.219}.2
   router:
     build:
       context: ..
@@ -41,18 +41,21 @@ services:
     cap_add:
       - NET_ADMIN
     environment:
-      ROUTING_DNS_SERVER: 172.29.219.4
+      ROUTING_DNS_SERVER: *fixture_ip
     volumes:
       - policy:/policy
       - router-cache:/var/lib/wg-routing
   fixture:
     image: docker.io/library/node:krypton-alpine@sha256:06d7adf3e0ef61a13f1d28682726366f97a15aa1888c934d3ecec86c33918b53
     command: ['node', '/fixture.mjs']
+    environment:
+      FIXTURE_IP: *fixture_ip
+      MIXED_ANSWER_IP: ${ROUTING_TEST_PREFIX:-172.29.219}.250
     volumes:
       - ./fixture.mjs:/fixture.mjs:ro
     networks:
       lab:
-        ipv4_address: 172.29.219.4
+        ipv4_address: *fixture_ip
   fs:
     build:
       context: ..
@@ -64,7 +67,7 @@ services:
       net.ipv4.ip_forward: '1'
     networks:
       lab:
-        ipv4_address: 172.29.219.3
+        ipv4_address: ${ROUTING_TEST_PREFIX:-172.29.219}.3
   client-a: &client
     build:
       context: ..
@@ -78,18 +81,18 @@ services:
       net.ipv4.conf.all.src_valid_mark: '1'
     networks:
       lab:
-        ipv4_address: 172.29.219.5
+        ipv4_address: ${ROUTING_TEST_PREFIX:-172.29.219}.5
   client-b:
     <<: *client
     networks:
       lab:
-        ipv4_address: 172.29.219.6
+        ipv4_address: ${ROUTING_TEST_PREFIX:-172.29.219}.6
 
 networks:
   lab:
     ipam:
       config:
-        - subnet: 172.29.219.0/24
+        - subnet: ${ROUTING_TEST_PREFIX:-172.29.219}.0/24
 volumes:
   wireguard:
   policy:

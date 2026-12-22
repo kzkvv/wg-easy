@@ -17,10 +17,10 @@ loopback port. The script creates an isolated Compose project and removes its
 containers, data volumes and test credentials on exit. It checks the dual-stack
 listener guard in a separate container without external network access.
 
-To check the author and committer identity of commits before publishing a fork
-PR, run the following from that checkout with the public GitHub login:
-
-    sh routing/check-public-commits.sh '<base>..HEAD' '<login>'
+Docker Compose owns the test addresses. If the default bridge subnet overlaps
+an existing network, run `ROUTING_TEST_PREFIX=172.29.228 sh routing/smoke.sh`.
+The DNS fixture returns the configured test HTTP address, plus an out-of-range
+address for the mixed-answer access-control test.
 
 ## WireGuard gateway integration
 
@@ -64,6 +64,8 @@ applies it. Check the applied status in the editor.
 
 Open **Admin → Routing**. Assign each peer to one group. Rules are evaluated in
 the displayed order and the group default covers the remaining destinations.
+New groups start with NL. The companion only configures the BY link when a
+group default or rule selects BY.
 An assigned group reaches the ordinary VPS uplink through NL and the transit
 WireGuard interface through BY. Unassigned peers follow the normal wg-easy path.
 Use a reachable DNS server in client profiles. Assigned DNS traffic is

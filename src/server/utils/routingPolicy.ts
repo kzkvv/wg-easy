@@ -19,8 +19,9 @@ import {
   accessPendingChain,
   accessPendingTable,
   asCidr,
+  bootstrapAccessChain,
+  bootstrapTable,
   pendingPolicySnapshot,
-  proxySources,
   requestSources,
   type DestinationAccess,
   sourceFamily,
@@ -136,12 +137,11 @@ type PeerSourceConfig = {
   serverAllowedIps: string[] | null;
 };
 
-async function liveSources(change?: PeerSourceConfig) {
-  const wg = await Database.interfaces.get();
-  const peers = await Database.clients.getAllPublic({});
-  return peers.flatMap<PeerSource>((stored) => {
-    const peer = stored.id === change?.id ? change : stored;
-    if (!peer.enabled || stored.interfaceId !== wg.name) return [];
+type AllocationPeer = PeerSourceConfig & { interfaceId: string };
+
+function peerSources(peers: AllocationPeer[], interfaceName: string) {
+  return peers.flatMap<PeerSource>((peer) => {
+    if (!peer.enabled || peer.interfaceId !== interfaceName) return [];
     const primary = WG_ENV.DISABLE_IPV6
       ? [peer.ipv4Address]
       : [peer.ipv4Address, peer.ipv6Address];
@@ -155,6 +155,17 @@ async function liveSources(change?: PeerSourceConfig) {
       peerId: peer.id,
     }));
   });
+}
+
+async function liveSources(change?: PeerSourceConfig) {
+  const wg = await Database.interfaces.get();
+  const peers = await Database.clients.getAllPublic({});
+  return peerSources(
+    peers.map((peer) =>
+      peer.id === change?.id ? { ...peer, ...change } : peer
+    ),
+    wg.name
+  );
 }
 
 function hasOverlappingOwner(
@@ -171,12 +182,54 @@ function hasOverlappingOwner(
   );
 }
 
+function protectedPeerIds(policy: RoutingPolicy) {
+  return [
+    ...policy.groups.flatMap(({ clients }) => clients),
+    ...(policy.access ?? []).map(({ clientId }) => clientId),
+  ];
+}
+
+function assertDistinctSources(
+  owners: PeerSource[],
+  protectedPeers: Set<number>
+) {
+  if (
+    owners.some(
+      ({ source, peerId }) =>
+        protectedPeers.has(peerId) &&
+        hasOverlappingOwner(owners, source, peerId)
+    )
+  ) {
+    throw createError({
+      statusCode: 409,
+      statusMessage:
+        'A routing client has a source network shared with another WireGuard peer',
+    });
+  }
+}
+
+/** Validate the final rows inside the allocator's transaction, before commit. */
+export async function routingAllocationValidator() {
+  if (!directory) return;
+  const { policy, applied } = await loadPolicy();
+  const protectedPeers = new Set([
+    ...protectedPeerIds(policy),
+    ...(applied?.policy ? protectedPeerIds(applied.policy) : []),
+  ]);
+  if (!protectedPeers.size) return;
+  const { name } = await Database.interfaces.get();
+  return (peers: AllocationPeer[]) =>
+    assertDistinctSources(peerSources(peers, name), protectedPeers);
+}
+
 async function runtimeRequest(
   policy: RoutingPolicy,
   owners: PeerSource[],
   rejectOverlap = false
 ): Promise<RoutingRequest> {
   const wg = await Database.interfaces.get();
+  if (rejectOverlap)
+    assertDistinctSources(owners, new Set(protectedPeerIds(policy)));
   const byId = new Map<number, string[]>();
   for (const { source, peerId } of owners) {
     const sources = byId.get(peerId) ?? [];
@@ -187,13 +240,6 @@ async function runtimeRequest(
   const sourcesForPeer = (id: number) => {
     const candidates = byId.get(id) ?? [];
     return candidates.filter((source) => {
-      if (rejectOverlap && hasOverlappingOwner(owners, source, id)) {
-        throw createError({
-          statusCode: 409,
-          statusMessage:
-            'A routing client has a source network shared with another WireGuard peer',
-        });
-      }
       const cidr = asCidr(source)!;
       const covered = candidates.some(
         (other) =>
@@ -414,8 +460,7 @@ function pendingAccessSources(): string[] {
 async function installAccessBarrier(
   next: RoutingRequest,
   prior: Array<RoutingRequest | null>,
-  owners: PeerSource[],
-  startup = false
+  owners: PeerSource[]
 ) {
   const wg = await Database.interfaces.get();
   const effective = new Map(
@@ -434,7 +479,6 @@ async function installAccessBarrier(
       }
     }
   }
-  if (startup) for (const id of effective.keys()) changed.add(id);
   // Publication can overtake release of a previously committed snapshot.
   // Move its still-pending sources to the new revision instead of orphaning them.
   const pending = mergeCidr([
@@ -492,7 +536,7 @@ async function installBootstrapGuard(
   blockAll: boolean
 ) {
   const wg = await Database.interfaces.get();
-  const sources = applied ? proxySources(applied) : [];
+  const sources = applied?.groups.flatMap(({ sources }) => sources) ?? [];
   const rules = sources.flatMap((source) => {
     const family = sourceFamily(source);
     const protocol = family === 4 ? 'ip' : 'ip6';
@@ -533,9 +577,35 @@ async function installBootstrapGuard(
       );
     }
   }
+  const accessSources =
+    applied?.access?.flatMap(({ peerId, sources }) =>
+      sources.filter((source) =>
+        owners.some(
+          (owner) => owner.peerId === peerId && owner.source === source
+        )
+      )
+    ) ?? [];
   applyNft([
-    'destroy table inet wg_easy_bootstrap',
-    'table inet wg_easy_bootstrap {',
+    'destroy table inet ' + bootstrapTable,
+    'table inet ' + bootstrapTable + ' {',
+    ...(applied && accessSources.length
+      ? [
+          'chain ' +
+            bootstrapAccessChain(applied.revision) +
+            ' { type filter hook prerouting priority mangle - 6; policy accept;',
+          ...accessSources.map(
+            (source) =>
+              'iifname "' +
+              wg.name +
+              '" ' +
+              (sourceFamily(source) === 4 ? 'ip' : 'ip6') +
+              ' saddr ' +
+              source +
+              ' drop'
+          ),
+          '}',
+        ]
+      : []),
     ...(blockAll
       ? [
           'chain input_guard { type filter hook input priority -2; policy accept;',
@@ -620,8 +690,7 @@ export function refreshRoutingPolicy<T>(
     await installAccessBarrier(
       next,
       [state.applied, state.desired],
-      pendingOwners,
-      !sync
+      pendingOwners
     );
     await installIngressGuard(next, owners);
     const accessInUse = Boolean(
