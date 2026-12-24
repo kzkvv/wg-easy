@@ -3,6 +3,7 @@ import { getValidatedRouterParams, readValidatedBody } from 'h3';
 import Database from '#server/utils/Database';
 import WireGuard from '#server/utils/WireGuard';
 import { definePermissionEventHandler } from '#server/utils/handler';
+import { assertRoutingPeerSources } from '#server/utils/routingPolicy';
 import { validateZod } from '#server/utils/types';
 import {
   ClientGetSchema,
@@ -26,8 +27,10 @@ export default definePermissionEventHandler(
     const client = await Database.clients.get(clientId);
     checkPermissions(client);
 
-    await Database.clients.update(clientId, data);
-    await WireGuard.saveConfig();
+    await WireGuard.saveConfig(async () => {
+      await assertRoutingPeerSources({ id: clientId, ...data });
+      return Database.clients.update(clientId, data);
+    });
 
     return { success: true };
   }

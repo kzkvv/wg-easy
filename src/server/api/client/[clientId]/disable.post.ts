@@ -18,8 +18,7 @@ export default definePermissionEventHandler(
     const client = await Database.clients.get(clientId);
     checkPermissions(client);
 
-    await Database.clients.toggle(clientId, false);
-    await WireGuard.saveConfig();
+    await WireGuard.saveConfig(() => Database.clients.toggle(clientId, false));
     return { success: true };
   }
 );

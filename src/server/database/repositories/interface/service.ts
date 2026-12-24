@@ -74,7 +74,10 @@ export class InterfaceService {
     });
   }
 
-  updateCidr(data: InterfaceCidrUpdateType) {
+  updateCidr(
+    data: InterfaceCidrUpdateType,
+    validateAllocation?: (peers: (typeof clientSchema.$inferSelect)[]) => void
+  ) {
     return this.#db.transaction(async (tx) => {
       const oldCidr = await tx.query.wgInterface
         .findFirst({
@@ -135,6 +138,8 @@ export class InterfaceService {
           .where(eq(clientSchema.id, client.id))
           .execute();
       }
+      if (validateAllocation)
+        validateAllocation(await tx.query.client.findMany().execute());
     });
   }
 }

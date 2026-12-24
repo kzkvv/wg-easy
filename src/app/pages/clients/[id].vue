@@ -253,15 +253,25 @@
         </FormElement>
       </PanelBody>
     </Panel>
+    <ClientsDestinationAccess
+      v-if="
+        authStore.userData && hasPermissions(authStore.userData, 'admin', 'any')
+      "
+      :key="id"
+      :client-id="Number(id)"
+      class="mt-4"
+    />
   </main>
 </template>
 
 <script lang="ts" setup>
 import { $fetch } from '#imports';
+import { hasPermissions } from '#shared/utils/permissions';
 
 const globalStore = useGlobalStore();
 
 const route = useRoute();
+const authStore = useAuthStore();
 const id = route.params.id as string;
 
 const { data: _data, refresh } = await useFetch(`/api/client/${id}`, {

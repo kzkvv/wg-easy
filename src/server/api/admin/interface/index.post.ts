@@ -5,6 +5,7 @@ import WireGuard from '#server/utils/WireGuard';
 import { WG_ENV } from '#server/utils/config';
 import { firewall } from '#server/utils/firewall';
 import { definePermissionEventHandler } from '#server/utils/handler';
+import { updateWithRoutingFirewallGuard } from '#server/utils/routingPolicy';
 import { validateZod } from '#server/utils/types';
 import { InterfaceUpdateSchema } from '#db/repositories/interface/types';
 
@@ -36,7 +37,13 @@ export default definePermissionEventHandler(
       }
     }
 
-    await Database.interfaces.update(data);
+    if (data.firewallEnabled) {
+      await updateWithRoutingFirewallGuard(() =>
+        Database.interfaces.update(data)
+      );
+    } else {
+      await Database.interfaces.update(data);
+    }
     await WireGuard.saveConfig();
     return { success: true };
   }

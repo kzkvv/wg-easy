@@ -7,6 +7,7 @@ import { mergeClientStatuses } from '#server/utils/clientStatus';
 import { OLD_ENV, WG_ENV } from '#server/utils/config';
 import { firewall } from '#server/utils/firewall';
 import { encodeQRCode } from '#server/utils/qr';
+import { refreshRoutingPolicy } from '#server/utils/routingPolicy';
 import type { ID } from '#server/utils/types';
 import { wg } from '#server/utils/wgHelper';
 import { setIntervalImmediately } from '#shared/utils/time';
@@ -22,11 +23,15 @@ class WireGuard {
   /**
    * Save and sync config
    */
-  async saveConfig() {
-    const wgInterface = await Database.interfaces.get();
-    await this.#saveWireguardConfig(wgInterface);
-    await this.#syncWireguardConfig(wgInterface);
-    await this.#applyFirewallRules(wgInterface);
+  async saveConfig(): Promise<void>;
+  async saveConfig<T>(update: () => Promise<T>): Promise<T>;
+  async saveConfig<T>(update?: () => Promise<T>) {
+    return refreshRoutingPolicy(async () => {
+      const wgInterface = await Database.interfaces.get();
+      await this.#saveWireguardConfig(wgInterface);
+      await this.#syncWireguardConfig(wgInterface);
+      await this.#applyFirewallRules(wgInterface);
+    }, update);
   }
 
   /**
@@ -203,6 +208,16 @@ class WireGuard {
     WG_DEBUG(`Starting Wireguard Interface ${wgInterface.name}...`);
     await this.#saveWireguardConfig(wgInterface);
     await wg.down(wgInterface.name).catch(() => {});
+    // Publishing new address owners is unsafe while the old peers are live.
+    if (
+      process.env.WG_ROUTING_DIR &&
+      (await wg.listInterfaces()).includes(wgInterface.name)
+    ) {
+      throw new Error(
+        `WireGuard interface ${wgInterface.name} survived teardown. Kept the previous routing guard.`
+      );
+    }
+    await refreshRoutingPolicy();
     await wg.up(wgInterface.name).catch((err) => {
       if (
         err &&
@@ -260,13 +275,22 @@ class WireGuard {
   }
 
   async Restart() {
+    if (process.env.WG_ROUTING_DIR) {
+      await refreshRoutingPolicy(async () => {
+        const wgInterface = await Database.interfaces.get();
+        await this.#saveWireguardConfig(wgInterface);
+        await wg.restart(wgInterface.name);
+        await this.#applyFirewallRules(wgInterface);
+      });
+      return;
+    }
     const wgInterface = await Database.interfaces.get();
     await wg.restart(wgInterface.name);
   }
 
   async cronJob() {
     const clients = await Database.clients.getAll();
-    let needsSave = false;
+    const expiredClients: ID[] = [];
     // Expires Feature
     for (const client of clients) {
       if (client.enabled !== true) continue;
@@ -274,9 +298,7 @@ class WireGuard {
         client.expiresAt !== null &&
         new Date() > new Date(client.expiresAt)
       ) {
-        WG_DEBUG(`Client ${client.id} expired.`);
-        await Database.clients.toggle(client.id, false);
-        needsSave = true;
+        expiredClients.push(client.id);
       }
     }
     // One Time Link Feature
@@ -291,8 +313,20 @@ class WireGuard {
       }
     }
 
-    if (needsSave) {
-      await this.saveConfig();
+    if (expiredClients.length) {
+      await this.saveConfig(async () => {
+        for (const id of expiredClients) {
+          const client = await Database.clients.get(id);
+          if (
+            client?.enabled &&
+            client.expiresAt !== null &&
+            new Date() > new Date(client.expiresAt)
+          ) {
+            WG_DEBUG(`Client ${id} expired.`);
+            await Database.clients.toggle(id, false);
+          }
+        }
+      });
     }
   }
 }
