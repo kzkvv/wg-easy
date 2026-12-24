@@ -67,11 +67,11 @@ the displayed order and the group default covers the remaining destinations.
 New groups start with NL. The companion only configures the BY link when a
 group default or rule selects BY.
 An assigned group reaches the ordinary VPS uplink through NL and the transit
-WireGuard interface through BY. Unassigned peers follow the normal wg-easy path.
-Use a reachable DNS server in client profiles. Assigned DNS traffic is
-intercepted for domain routing, including domains sharing an address, while
-unassigned clients use their configured server directly. Connections without
-usable DNS or hostname information can still match IP rules.
+WireGuard interface through BY. Unassigned peers keep the ordinary VPS exit.
+Use a reachable DNS server in client profiles. The companion intercepts DNS
+for group members and peers with domain access lists, including unassigned
+peers. Other unassigned peers use their configured DNS server directly.
+Connections without usable DNS or hostname information can still match IP rules.
 Regular expressions use the sing-box Go regex syntax.
 
 For a site-to-site peer, group rules also cover source prefixes in its Server
@@ -103,6 +103,9 @@ the last applied policy using the current WireGuard peers. During a policy
 switch, previously assigned sources remain protected until the companion has
 committed the replacement. If publishing the status fails, the companion
 retries it while forwarding traffic.
+Peer updates are checked against the routing request size limit before commit.
+If existing data exceeds that limit at startup, the gateway blocks tunnel
+traffic and leaves the admin panel available to reduce the policy.
 Routing exclusions follow the active WireGuard subnet after an interface restart.
 
 The WireGuard process installs its ingress guard before enabling the interface.
@@ -115,7 +118,6 @@ before changing routing assignments or enabling the per-client firewall.
 If an old interface survives teardown during startup, wg-easy keeps the
 previous routing guard and reports the teardown error.
 
-The existing wg-easy per-client firewall applies in the forwarding chain.
-Routing groups intercept traffic before that chain, so the panel keeps these
-two modes mutually exclusive. Clear group assignments and wait for the empty
-policy to apply before enabling the per-client firewall.
+The built-in per-client firewall filters forwarded traffic. The companion
+intercepts traffic earlier. Clear both routing assignments and destination
+lists and wait for the empty policy to apply before enabling that firewall.

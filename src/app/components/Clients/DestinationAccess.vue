@@ -40,16 +40,19 @@
       </FormElement>
     </PanelBody>
   </Panel>
+  <p v-else-if="error" role="alert">{{ t('routing.loadFailed') }}</p>
 </template>
 
 <script lang="ts" setup>
 import { $fetch } from '#imports';
+import { decodeRoutingDocument } from '#shared/routing/editor';
 
 const props = defineProps<{ clientId: number }>();
 const { t } = useI18n();
 const clientId = props.clientId;
-const { data } = await useFetch('/api/admin/routing', {
+const { data, error } = await useFetch('/api/admin/routing', {
   key: 'destination-access-' + clientId,
+  transform: decodeRoutingDocument,
 });
 const current = data.value?.policy.access?.find(
   (entry) => entry.clientId === clientId
@@ -58,7 +61,7 @@ const deny = ref([...(current?.deny ?? [])]);
 const allow = ref([...(current?.allow ?? [])]);
 const { canSave, canRefresh, checking, dirty, message, refreshStatus, save } =
   useRoutingEditor(
-    () => ({ deny: deny.value, allow: allow.value }),
+    () => ({ deny: [...deny.value], allow: [...allow.value] }),
     data.value?.policyVersion,
     (body, headers) =>
       $fetch(`/api/admin/routing/access/${clientId}`, {

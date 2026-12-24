@@ -16,6 +16,7 @@ import {
   proxySources,
   usesByExit,
   requestSources,
+  recoveryBarrierRevision,
   routingRequestMaxBytes,
   routingRequestSchema,
   routingRevision,
@@ -180,6 +181,10 @@ let appliedNetworks: string | undefined;
 let processed: string | undefined;
 let retryAt = 0;
 let closing = false;
+
+function boxRunning() {
+  return processBox?.exitCode === null && processBox.signalCode === null;
+}
 
 async function stopBox() {
   const child = processBox;
@@ -386,7 +391,9 @@ try {
 let restoreAt = 0;
 let networkCheckAt = 0;
 let routeError = false;
+let hadRequest = false;
 while (!closing) {
+  let restoreError: string | undefined;
   if (!applied && lastApplied && Date.now() >= restoreAt) {
     try {
       await apply(lastApplied);
@@ -395,6 +402,7 @@ while (!closing) {
       pendingStatus = { revision: lastApplied.revision, state: 'applied' };
     } catch (error) {
       console.error('Could not restore last applied routing policy', error);
+      restoreError = errorMessage(error);
       restoreAt = Date.now() + 5000;
     }
   }
@@ -407,6 +415,20 @@ while (!closing) {
       console.error('Could not read routing request:', errorMessage(error));
     }
   }
+  const returningToApplied = hadRequest && !request && applied !== undefined;
+  hadRequest = Boolean(request);
+  if (returningToApplied) {
+    processed = applied?.revision;
+    retryAt = 0;
+    networkCheckAt = 0;
+  }
+  if (!request && lastApplied && restoreError) {
+    pendingStatus = {
+      revision: lastApplied.revision,
+      state: 'error',
+      message: restoreError,
+    };
+  }
 
   try {
     if (
@@ -418,13 +440,7 @@ while (!closing) {
       await apply(request);
       retryAt = 0;
       pendingStatus = { revision: request.revision, state: 'applied' };
-    } else if (
-      applied &&
-      proxySources(applied).length &&
-      (!processBox ||
-        processBox.exitCode !== null ||
-        processBox.signalCode !== null)
-    ) {
+    } else if (applied && proxySources(applied).length && !boxRunning()) {
       await stopBox();
       try {
         await startBox(applied);
@@ -432,18 +448,17 @@ while (!closing) {
         await stopBox();
         throw error;
       }
-      if (request?.revision === applied.revision) {
-        pendingStatus = { revision: request.revision, state: 'applied' };
+      if (!routeError && (!request || request.revision === applied.revision)) {
+        pendingStatus = { revision: applied.revision, state: 'applied' };
       }
     }
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-      const message = errorMessage(error);
-      console.error(message);
-      if (request) {
-        if (processed === request.revision) retryAt = Date.now() + 10000;
-        pendingStatus = { revision: request.revision, state: 'error', message };
-      }
+    const message = errorMessage(error);
+    console.error(message);
+    if (request && processed === request.revision) retryAt = Date.now() + 10000;
+    const failed = request ?? applied;
+    if (failed) {
+      pendingStatus = { revision: failed.revision, state: 'error', message };
     }
   }
   // Persist document-only edits without restarting listeners or reapplying rules.
@@ -452,7 +467,9 @@ while (!closing) {
     try {
       await writeRecord('applied.json', snapshot);
       applied = snapshot;
-      pendingStatus = { revision: snapshot.revision, state: 'applied' };
+      if (!routeError) {
+        pendingStatus = { revision: snapshot.revision, state: 'applied' };
+      }
     } catch (error) {
       // Keep the old snapshot and retry the write on the next iteration.
       const message = errorMessage(error);
@@ -462,10 +479,16 @@ while (!closing) {
   }
   if (applied && Date.now() >= networkCheckAt) {
     networkCheckAt = Date.now() + 2000;
+    const reportHealth =
+      !request || (request.revision === applied.revision && !retryAt);
     try {
       refreshCapture(applied);
       if (usesByExit(applied)) ensureRouting(applied);
-      if (routeError && request?.revision === applied.revision && !retryAt) {
+      if (
+        (routeError || returningToApplied) &&
+        reportHealth &&
+        (boxRunning() || !proxySources(applied).length)
+      ) {
         pendingStatus = { revision: applied.revision, state: 'applied' };
       }
       routeError = false;
@@ -473,7 +496,7 @@ while (!closing) {
       routeError = true;
       const message = errorMessage(error);
       console.error('Could not reconcile routing interfaces:', message);
-      if (request?.revision === applied.revision && !retryAt) {
+      if (reportHealth) {
         pendingStatus = { revision: applied.revision, state: 'error', message };
       }
     }
@@ -485,19 +508,23 @@ while (!closing) {
     appliedNetworks !== undefined
   ) {
     try {
-      command('nft', ['destroy', 'table', 'inet', bootstrapTable]);
-      command(
-        'nft',
-        ['-f', '-'],
-        'add table inet ' +
-          accessPendingTable +
-          '\n' +
-          'destroy chain inet ' +
+      const release = [
+        'destroy table inet ' + bootstrapTable,
+        'add table inet ' + accessPendingTable,
+        'destroy chain inet ' +
           accessPendingTable +
           ' ' +
-          accessPendingChain(applied.revision) +
-          '\n'
-      );
+          accessPendingChain(applied.revision),
+      ];
+      if (!pendingPolicySnapshot(request, applied)) {
+        release.push(
+          'destroy chain inet ' +
+            accessPendingTable +
+            ' ' +
+            accessPendingChain(recoveryBarrierRevision(applied))
+        );
+      }
+      command('nft', ['-f', '-'], release.join('\n') + '\n');
     } catch (error) {
       canReport = false;
       console.error('Could not release startup or access protection', error);

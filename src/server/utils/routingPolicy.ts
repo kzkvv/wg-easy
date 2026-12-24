@@ -2,6 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 
 import {
   containsCidr,
@@ -14,7 +15,7 @@ import { createError } from 'h3';
 import Database from '#server/utils/Database';
 import { isInterfaceName } from '#server/utils/interfaceName';
 import { WG_ENV } from '#server/utils/config';
-import type { RoutingStatus, RoutingWrite } from '#shared/routing/editor';
+import { routingStatusSchema, type RoutingWrite } from '#shared/routing/editor';
 import {
   accessDestination,
   accessPendingChain,
@@ -24,6 +25,7 @@ import {
   bootstrapTable,
   pendingPolicySnapshot,
   requestSources,
+  recoveryBarrierRevision,
   type DestinationAccess,
   sourceFamily,
   routingPeerMark,
@@ -38,9 +40,25 @@ import {
 const directory = process.env.WG_ROUTING_DIR;
 const emptyPolicy: RoutingPolicy = { groups: [] };
 let queue: Promise<unknown> = Promise.resolve();
-let peerSyncPending = false;
+let peerSyncState: 'ready' | 'pending' | 'failed' = 'ready';
+let routingQuarantined = false;
+const policyTooLargeMessage = 'Routing policy is too large';
+// Runtime revisions hash the compiled rules, which can stay the same when the
+// document grows. The sidecar must not release quarantine for an older request.
+const quarantineRevision = createHash('sha256')
+  .update('wg-easy oversized routing policy quarantine')
+  .digest('hex');
+const quarantineSources = ['0.0.0.0/0', '::/0'];
+const peerSyncMessage =
+  'WireGuard configuration is out of sync. Restart the interface before changing routing.';
 const pendingPeerChanges = new Set<string>();
 const pendingPeerMarks = new Set<string>();
+
+function finishPeerSync() {
+  pendingPeerChanges.clear();
+  pendingPeerMarks.clear();
+  peerSyncState = 'ready';
+}
 
 function serialized<T>(operation: () => Promise<T>) {
   const next = queue.then(operation);
@@ -49,11 +67,10 @@ function serialized<T>(operation: () => Promise<T>) {
 }
 
 function requireSyncedPeers() {
-  if (peerSyncPending) {
+  if (peerSyncState !== 'ready') {
     throw createError({
       statusCode: 409,
-      statusMessage:
-        'WireGuard configuration is out of sync. Restart the interface before changing routing.',
+      statusMessage: peerSyncMessage,
     });
   }
 }
@@ -78,8 +95,11 @@ async function writeJson(name: string, value: unknown) {
       mode: 0o600,
     });
     await rename(temporary, join(directory, name));
-  } finally {
-    await rm(temporary, { force: true });
+  } catch (error) {
+    await rm(temporary, { force: true }).catch((cleanupError) => {
+      console.error('Could not remove temporary routing record', cleanupError);
+    });
+    throw error;
   }
 }
 
@@ -98,6 +118,13 @@ async function readRequest(name: string) {
     console.error('Could not read routing ' + name, error);
     return { request: null, invalid: true };
   }
+}
+
+async function readRoutingStatus() {
+  const parsed = routingStatusSchema.safeParse(
+    await readJson('status.json').catch(() => null)
+  );
+  return parsed.success ? parsed.data : null;
 }
 
 async function loadPolicy() {
@@ -158,15 +185,9 @@ function peerSources(peers: AllocationPeer[], interfaceName: string) {
   });
 }
 
-async function liveSources(change?: PeerSourceConfig) {
+async function liveSources() {
   const wg = await Database.interfaces.get();
-  const peers = await Database.clients.getAllPublic({});
-  return peerSources(
-    peers.map((peer) =>
-      peer.id === change?.id ? { ...peer, ...change } : peer
-    ),
-    wg.name
-  );
+  return peerSources(await Database.clients.getAllPublic({}), wg.name);
 }
 
 function hasOverlappingOwner(
@@ -218,19 +239,19 @@ export async function routingAllocationValidator() {
     ...(applied?.policy ? protectedPeerIds(applied.policy) : []),
   ]);
   if (!protectedPeers.size) return;
-  const { name } = await Database.interfaces.get();
-  return (peers: AllocationPeer[]) =>
-    assertDistinctSources(peerSources(peers, name), protectedPeers);
+  const { name, firewallEnabled } = await Database.interfaces.get();
+  return (peers: AllocationPeer[]) => {
+    const owners = peerSources(peers, name);
+    assertDistinctSources(owners, protectedPeers);
+    checkRequestSize(compileRuntimeRequest(policy, owners, firewallEnabled));
+  };
 }
 
-async function runtimeRequest(
+function compileRuntimeRequest(
   policy: RoutingPolicy,
   owners: PeerSource[],
-  rejectOverlap = false
-): Promise<RoutingRequest> {
-  const wg = await Database.interfaces.get();
-  if (rejectOverlap)
-    assertDistinctSources(owners, new Set(protectedPeerIds(policy)));
+  firewallEnabled: boolean
+): RoutingRequest {
   const byId = new Map<number, string[]>();
   for (const { source, peerId } of owners) {
     const sources = byId.get(peerId) ?? [];
@@ -252,7 +273,7 @@ async function runtimeRequest(
       return !covered;
     });
   };
-  const groups = wg.firewallEnabled
+  const groups = firewallEnabled
     ? []
     : policy.groups.flatMap(({ clients, ...group }) => {
         const sources = clients.flatMap(sourcesForPeer);
@@ -278,14 +299,14 @@ async function runtimeRequest(
     ];
   });
 
-  return routingRequestSchema.parse({
+  return {
     version: 1,
     revision: routingRevision(groups, sourcePeers, access),
     groups,
     sourcePeers,
     ...(access.length ? { access } : {}),
     policy,
-  });
+  };
 }
 
 function compileAccessMatches(entries: string[]) {
@@ -300,11 +321,12 @@ function compileAccessMatches(entries: string[]) {
 }
 
 export async function assertRoutingPeerSources(change: PeerSourceConfig) {
-  if (!directory) return;
-  const { policy, applied } = await loadPolicy();
-  const owners = await liveSources(change);
-  await runtimeRequest(policy, owners, true);
-  if (applied?.policy) await runtimeRequest(applied.policy, owners, true);
+  const validate = await routingAllocationValidator();
+  if (!validate) return;
+  const peers = await Database.clients.getAllPublic({});
+  validate(
+    peers.map((peer) => (peer.id === change.id ? { ...peer, ...change } : peer))
+  );
 }
 
 async function installIngressGuard(
@@ -414,6 +436,15 @@ async function installIngressGuard(
   ]);
 }
 
+class NftUpdateError extends Error {
+  constructor(
+    message: string,
+    readonly outcomeUncertain: boolean
+  ) {
+    super(message);
+  }
+}
+
 function applyNft(rules: string[]) {
   const result = spawnSync('nft', ['-f', '-'], {
     input: rules.join('\n') + '\n',
@@ -421,14 +452,17 @@ function applyNft(rules: string[]) {
     timeout: 10000,
   });
   if (result.status !== 0) {
-    throw new Error(
+    throw new NftUpdateError(
       'Could not apply the routing ingress guard: ' +
-        (result.stderr?.trim() || result.error?.message)
+        (result.stderr?.trim() || result.error?.message),
+      result.status === null
     );
   }
 }
 
-function pendingAccessSources(): string[] {
+type AccessBarrier = { revision: string; sources: string[] };
+
+function readAccessBarrier(): AccessBarrier | undefined {
   const result = spawnSync(
     'nft',
     ['-j', 'list', 'table', 'inet', accessPendingTable],
@@ -438,7 +472,7 @@ function pendingAccessSources(): string[] {
     }
   );
   if (result.status !== 0) {
-    if (result.stderr?.includes('No such file or directory')) return [];
+    if (result.stderr?.includes('No such file or directory')) return;
     throw new Error(
       result.stderr?.trim() || 'Could not read the pending access barrier'
     );
@@ -447,22 +481,32 @@ function pendingAccessSources(): string[] {
   const { nftables } = JSON.parse(result.stdout) as {
     nftables: Array<{ chain?: { name: string }; set?: { elem?: Element[] } }>;
   };
-  if (!nftables.some(({ chain }) => chain?.name.startsWith('pending_')))
-    return [];
-  return nftables.flatMap(({ set }) =>
-    (set?.elem ?? []).map((element) =>
-      typeof element === 'string'
-        ? element
-        : element.prefix.addr + '/' + element.prefix.len
-    )
+  const current = nftables.find(({ chain }) =>
+    chain?.name.startsWith('pending_')
   );
+  const revision = current?.chain?.name.slice('pending_'.length);
+  if (!revision) return;
+  if (!/^[a-f0-9]{64}$/.test(revision)) {
+    throw new Error('Invalid pending access revision');
+  }
+  return {
+    revision,
+    sources: nftables.flatMap(({ set }) =>
+      (set?.elem ?? []).map((element) =>
+        typeof element === 'string'
+          ? element
+          : element.prefix.addr + '/' + element.prefix.len
+      )
+    ),
+  };
 }
 
 async function installAccessBarrier(
   next: RoutingRequest,
   prior: Array<RoutingRequest | null>,
   owners: PeerSource[],
-  reconcileOwners = false
+  reconcileOwners = false,
+  carried = readAccessBarrier()?.sources ?? []
 ) {
   const wg = await Database.interfaces.get();
   const effective = new Map(
@@ -474,9 +518,7 @@ async function installAccessBarrier(
       (snapshot?.access ?? []).map((rule) => [rule.peerId, rule])
     );
     for (const id of new Set([...effective.keys(), ...previous.keys()])) {
-      if (
-        JSON.stringify(effective.get(id)) !== JSON.stringify(previous.get(id))
-      ) {
+      if (!isDeepStrictEqual(effective.get(id), previous.get(id))) {
         changed.add(id);
       }
     }
@@ -484,7 +526,6 @@ async function installAccessBarrier(
   // Publication can overtake release of a previously committed snapshot.
   // Carry staged addresses forward, but after a kernel sync retain them only
   // where a live owner still has an accepted or proposed access policy.
-  const carried = pendingAccessSources();
   const liveAccess = new Set(
     [next, ...prior].flatMap((snapshot) =>
       (snapshot?.access ?? []).map(({ peerId }) => peerId)
@@ -501,8 +542,18 @@ async function installAccessBarrier(
       .filter(({ peerId }) => changed.has(peerId))
       .map(({ source }) => asCidr(source)!),
   ]);
+  if (pending.length || carried.length) {
+    writeAccessBarrier(wg.name, next.revision, pending);
+  }
+}
+
+function writeAccessBarrier(
+  interfaceName: string,
+  revision: string,
+  pending: string[]
+) {
   if (!pending.length) {
-    if (carried.length) applyNft(['destroy table inet ' + accessPendingTable]);
+    applyNft(['destroy table inet ' + accessPendingTable]);
     return;
   }
   const sets: string[] = [];
@@ -526,7 +577,7 @@ async function installAccessBarrier(
     );
     rules.push(
       'iifname "' +
-        wg.name +
+        interfaceName +
         '" ' +
         protocol +
         ' saddr @blocked' +
@@ -539,7 +590,7 @@ async function installAccessBarrier(
     'table inet ' + accessPendingTable + ' {',
     ...sets,
     'chain ' +
-      accessPendingChain(next.revision) +
+      accessPendingChain(revision) +
       ' { type filter hook prerouting priority mangle - 6; policy accept;',
     ...rules,
     '}',
@@ -642,11 +693,27 @@ async function installBootstrapGuard(
   ]);
 }
 
+function requestTooLarge(request: RoutingRequest) {
+  const parsed = routingRequestSchema.safeParse(request);
+  if (!parsed.success) {
+    if (
+      parsed.error.issues.every(
+        (issue) => issue.code === 'too_big' && issue.origin === 'array'
+      )
+    )
+      return true;
+    throw parsed.error;
+  }
+  return (
+    Buffer.byteLength(JSON.stringify(request) + '\n') > routingRequestMaxBytes
+  );
+}
+
 function checkRequestSize(next: RoutingRequest) {
-  if (Buffer.byteLength(JSON.stringify(next) + '\n') > routingRequestMaxBytes) {
+  if (requestTooLarge(next)) {
     throw createError({
       statusCode: 413,
-      statusMessage: 'Routing policy is too large',
+      statusMessage: policyTooLargeMessage,
     });
   }
 }
@@ -665,10 +732,12 @@ export function refreshRoutingPolicy<T>(
     const previousOwners = sync ? await liveSources() : [];
     const state = await loadPolicy();
     const result = await update?.();
-    if (sync) peerSyncPending = true;
-    const peers = new Set(
-      (await Database.clients.getAllPublic({})).map((peer) => peer.id)
-    );
+    if (sync) peerSyncState = 'pending';
+    const [wg, clients] = await Promise.all([
+      Database.interfaces.get(),
+      Database.clients.getAllPublic({}),
+    ]);
+    const peers = new Set(clients.map((peer) => peer.id));
     const cleaned = {
       ...state.policy,
       ...(state.policy.access
@@ -683,9 +752,22 @@ export function refreshRoutingPolicy<T>(
         clients: group.clients.filter((id) => peers.has(id)),
       })),
     };
-    const owners = await liveSources();
-    const next = await runtimeRequest(cleaned, owners);
-    checkRequestSize(next);
+    const owners = peerSources(clients, wg.name);
+    const next = compileRuntimeRequest(cleaned, owners, wg.firewallEnabled);
+    if (requestTooLarge(next)) {
+      // Current allocations are checked before commit. Historical rows can
+      // still exceed the limit. Keep the guard installed while syncing removals.
+      writeAccessBarrier(wg.name, quarantineRevision, quarantineSources);
+      routingQuarantined = true;
+      if (sync) {
+        await sync();
+        finishPeerSync();
+      }
+      return result;
+    }
+    const barrier = readAccessBarrier();
+    const recoveringQuarantine =
+      routingQuarantined || barrier?.revision === quarantineRevision;
     if (sync) {
       const old = new Map(
         previousOwners.map(({ source, peerId }) => [source, peerId])
@@ -708,39 +790,55 @@ export function refreshRoutingPolicy<T>(
     if (state.blockAll || (!sync && state.applied)) {
       await installBootstrapGuard(state.applied, owners, state.blockAll);
     }
-    const pendingOwners = sync ? [...previousOwners, ...owners] : owners;
-    await installAccessBarrier(
-      next,
-      [state.applied, state.desired],
-      pendingOwners,
-      !sync
-    );
+    const accessPrior = [state.applied, state.desired];
+    if (!recoveringQuarantine) {
+      await installAccessBarrier(
+        next,
+        accessPrior,
+        sync ? [...previousOwners, ...owners] : owners,
+        !sync,
+        barrier?.sources ?? []
+      );
+    }
     await installIngressGuard(next, owners);
     const accessInUse = Boolean(
       next.access?.length ||
       state.applied?.access?.length ||
       state.desired?.access?.length
     );
-    if (!state.blockAll && !accessInUse) await writeJson('request.json', next);
+    if (!state.blockAll && !accessInUse && !recoveringQuarantine)
+      await writeJson('request.json', next);
     // Do not release a changed access policy while previous WireGuard owners
     // are still in the kernel.
     if (sync) {
       await sync();
       await installIngressGuard(next, owners, false);
-      await installAccessBarrier(
-        next,
-        [state.applied, state.desired],
-        owners,
-        true
-      );
-      pendingPeerChanges.clear();
-      pendingPeerMarks.clear();
-      peerSyncPending = false;
+      if (!recoveringQuarantine)
+        await installAccessBarrier(next, accessPrior, owners, true);
     }
-    if (!state.blockAll && accessInUse) await writeJson('request.json', next);
+    if (!state.blockAll && (accessInUse || recoveringQuarantine)) {
+      if (recoveringQuarantine) {
+        writeAccessBarrier(
+          wg.name,
+          recoveryBarrierRevision(next),
+          quarantineSources
+        );
+      }
+      await writeJson('request.json', next);
+      routingQuarantined = false;
+    }
+    if (sync) finishPeerSync();
     return result;
   };
-  return directory ? serialized(refresh) : refresh();
+  if (!directory) return refresh();
+  return serialized(async () => {
+    try {
+      return await refresh();
+    } catch (error) {
+      if (peerSyncState === 'pending') peerSyncState = 'failed';
+      throw error;
+    }
+  });
 }
 
 function routingPolicyVersion(policy: RoutingPolicy) {
@@ -748,19 +846,31 @@ function routingPolicyVersion(policy: RoutingPolicy) {
 }
 
 export async function getRoutingPolicy() {
-  const [{ policy, blockAll, desired, applied }, peers, wg, rawStatus] =
+  const [{ policy, blockAll, desired, applied }, peers, wg, savedStatus] =
     await Promise.all([
       loadPolicy(),
       Database.clients.getAllPublic({}),
       Database.interfaces.get(),
-      readJson('status.json').catch(() => null),
+      readRoutingStatus(),
     ]);
-  let status = rawStatus as RoutingStatus | null;
+  let status = savedStatus;
   if (blockAll) {
     status = {
       revision: '',
       state: 'error',
       message: 'No valid routing policy could be recovered',
+    };
+  } else if (peerSyncState === 'failed') {
+    status = {
+      revision: desired?.revision ?? '',
+      state: 'error',
+      message: peerSyncMessage,
+    };
+  } else if (routingQuarantined) {
+    status = {
+      revision: desired?.revision ?? '',
+      state: 'error',
+      message: policyTooLargeMessage,
     };
   } else if (
     status?.state === 'applied' &&
@@ -809,10 +919,7 @@ function updateRoutingPolicy(
     ]);
     const ids = new Set(peers.map((peer) => peer.id));
     const policy = routingPolicySchema.parse(update(state.policy, ids));
-    const assigned = [
-      ...policy.groups.flatMap((group) => group.clients),
-      ...(policy.access ?? []).map(({ clientId }) => clientId),
-    ];
+    const assigned = protectedPeerIds(policy);
     if (wg.firewallEnabled && assigned.length) {
       throw createError({
         statusCode: 409,
@@ -826,23 +933,73 @@ function updateRoutingPolicy(
         statusMessage: 'Routing policy references a missing client',
       });
     }
-    const owners = await liveSources();
-    const next = await runtimeRequest(policy, owners, true);
+    const owners = peerSources(peers, wg.name);
+    assertDistinctSources(owners, new Set(assigned));
+    const next = compileRuntimeRequest(policy, owners, wg.firewallEnabled);
     checkRequestSize(next);
-    const previous = await runtimeRequest(state.policy, owners);
-    await installAccessBarrier(next, [state.desired, state.applied], owners);
+    const previousBarrier = readAccessBarrier();
+    const recoveringQuarantine =
+      routingQuarantined || previousBarrier?.revision === quarantineRevision;
+    let ingressStarted = false;
+    let ingressInstalled = false;
     try {
+      if (recoveringQuarantine) {
+        // The companion releases this barrier only for the repaired snapshot.
+        writeAccessBarrier(
+          wg.name,
+          recoveryBarrierRevision(next),
+          quarantineSources
+        );
+      } else {
+        await installAccessBarrier(
+          next,
+          [state.desired, state.applied],
+          owners,
+          false,
+          previousBarrier?.sources ?? []
+        );
+      }
+      ingressStarted = true;
       await installIngressGuard(next, owners, false);
+      ingressInstalled = true;
       await writeJson('request.json', next);
     } catch (error) {
-      await installIngressGuard(previous, owners, false);
-      if (state.desired?.revision === state.applied?.revision) {
-        applyNft(['destroy table inet ' + accessPendingTable]);
-      } else {
-        await installAccessBarrier(previous, [state.applied], owners);
+      try {
+        // nft applies the ingress update atomically. After a rejected update,
+        // the earlier rules still run and only the staged barrier needs undoing.
+        if (
+          ingressInstalled ||
+          (ingressStarted &&
+            error instanceof NftUpdateError &&
+            error.outcomeUncertain)
+        ) {
+          const previous = compileRuntimeRequest(
+            state.policy,
+            owners,
+            wg.firewallEnabled
+          );
+          await installIngressGuard(previous, owners, false);
+        }
+        if (recoveringQuarantine) {
+          writeAccessBarrier(wg.name, quarantineRevision, quarantineSources);
+        } else {
+          writeAccessBarrier(
+            wg.name,
+            previousBarrier?.revision ?? '',
+            previousBarrier?.sources ?? []
+          );
+        }
+      } catch (rollbackError) {
+        peerSyncState = 'failed';
+        throw new AggregateError(
+          [error, rollbackError],
+          'Could not publish routing policy or restore its guards',
+          { cause: rollbackError }
+        );
       }
       throw error;
     }
+    routingQuarantined = false;
     return {
       revision: next.revision,
       policyVersion: routingPolicyVersion(policy),
@@ -883,12 +1040,10 @@ export function updateWithRoutingFirewallGuard<T>(update: () => Promise<T>) {
   return serialized(async () => {
     requireSyncedPeers();
     const { policy, desired: request, applied, blockAll } = await loadPolicy();
-    const status = (await readJson('status.json')) as {
-      revision?: string;
-      state?: string;
-    } | null;
+    const status = await readRoutingStatus();
     if (
       blockAll ||
+      routingQuarantined ||
       policy.groups.some((group) => group.clients.length) ||
       Boolean(policy.access?.length) ||
       applied?.groups.length ||

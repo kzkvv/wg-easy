@@ -1,29 +1,31 @@
 import { computed, onScopeDispose, ref } from 'vue';
 
 import {
+  routingStatusResponseSchema,
   routingVersionHeader,
-  type RoutingStatus,
-  type RoutingWrite,
+  routingWriteSchema,
 } from '#shared/routing/editor';
 
-type MessageKey = 'applying' | 'pending' | 'applied' | 'failed';
+type MessageKey =
+  | 'applying'
+  | 'pending'
+  | 'applied'
+  | 'failed'
+  | 'invalidStatus'
+  | 'invalidWrite';
 
 export function useRoutingEditor<Draft>(
-  readDraft: () => Draft,
+  snapshotDraft: () => Draft,
   initialVersion: string | undefined,
-  write: (
-    snapshot: Draft,
-    headers: Record<string, string>
-  ) => Promise<RoutingWrite>,
-  readStatus: (signal: AbortSignal) => Promise<{
-    policyVersion: string;
-    status: RoutingStatus | null;
-  }>,
+  write: (snapshot: Draft, headers: Record<string, string>) => Promise<unknown>,
+  readStatus: (signal: AbortSignal) => Promise<unknown>,
   translate: (key: MessageKey) => string
 ) {
   let policyVersion = initialVersion;
-  const accepted = ref(JSON.stringify(readDraft()));
-  const dirty = computed(() => JSON.stringify(readDraft()) !== accepted.value);
+  const accepted = ref(JSON.stringify(snapshotDraft()));
+  const dirty = computed(
+    () => JSON.stringify(snapshotDraft()) !== accepted.value
+  );
   const saving = ref(false);
   const checking = ref(false);
   const pendingRevision = ref<string>();
@@ -62,11 +64,22 @@ export function useRoutingEditor<Draft>(
 
   async function checkStatus() {
     const revision = pendingRevision.value;
-    const result = await readStatus(lifetime.signal).catch(() => null);
-    const status = result?.status;
+    let body: unknown;
+    try {
+      body = await readStatus(lifetime.signal);
+    } catch {
+      return false;
+    }
+    if (lifetime.signal.aborted) return false;
+
+    const result = routingStatusResponseSchema.safeParse(body);
+    if (!result.success) {
+      feedback.value = 'invalidStatus';
+      return true;
+    }
+    const { policyVersion: statusVersion, status } = result.data;
     if (
-      lifetime.signal.aborted ||
-      result?.policyVersion !== policyVersion ||
+      statusVersion !== policyVersion ||
       !status ||
       status.revision !== revision
     ) {
@@ -96,29 +109,24 @@ export function useRoutingEditor<Draft>(
 
   async function save() {
     if (!canSave.value || !policyVersion || lifetime.signal.aborted) return;
-    const snapshot = JSON.stringify(readDraft());
+    const snapshot = snapshotDraft();
+    const snapshotKey = JSON.stringify(snapshot);
     saving.value = true;
-    pendingRevision.value = undefined;
     feedback.value = 'applying';
     try {
-      const { revision, policyVersion: nextVersion } = await write(
-        JSON.parse(snapshot),
-        { [routingVersionHeader]: policyVersion }
-      );
+      const body = await write(snapshot, {
+        [routingVersionHeader]: policyVersion,
+      });
       if (lifetime.signal.aborted) return;
-      if (
-        typeof revision !== 'string' ||
-        !revision ||
-        typeof nextVersion !== 'string' ||
-        !nextVersion
-      ) {
-        feedback.value = 'failed';
+      const result = routingWriteSchema.safeParse(body);
+      if (!result.success) {
+        feedback.value = 'invalidWrite';
         return;
       }
 
-      policyVersion = nextVersion;
-      accepted.value = snapshot;
-      pendingRevision.value = revision;
+      policyVersion = result.data.policyVersion;
+      accepted.value = snapshotKey;
+      pendingRevision.value = result.data.revision;
       for (let attempt = 0; attempt < 20; attempt++) {
         await waitForStatus();
         if (lifetime.signal.aborted || (await checkStatus())) return;

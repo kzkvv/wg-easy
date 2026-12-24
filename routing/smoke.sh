@@ -8,7 +8,10 @@ ROUTING_TEST_PASSWORD=$(openssl rand -hex 24)
 export ROUTING_TEST_PASSWORD
 dc() { docker compose --env-file /dev/null -p "$project" -f routing/compose.yml "$@"; }
 cleanup() {
-  if test "$?" -ne 0; then dc logs --tail=45 wg-easy router fixture >&2 || true; fi
+  if test "$?" -ne 0; then
+    dc ps -a >&2 || true
+    dc logs --tail=45 router fixture >&2 || true
+  fi
   dc down -v --rmi local >/dev/null 2>&1 || true
   rm -rf "$scratch"
 }
@@ -35,9 +38,9 @@ for attempt in $(seq 1 40); do
 done
 
 test "$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' "$base/api/admin/routing")" = 401
-curl -fsS --max-time 10 -c "$scratch/session" -H 'Content-Type: application/json' \
-  -d "$(jq -nc --arg password "$ROUTING_TEST_PASSWORD" \
-  '{username:"routing-admin",password:$password,remember:false}')" "$base/api/auth/password" >/dev/null
+jq -nc '{username:"routing-admin",password:env.ROUTING_TEST_PASSWORD,remember:false}' |
+  curl -fsS --max-time 10 -c "$scratch/session" -H 'Content-Type: application/json' \
+    --data-binary @- "$base/api/auth/password" >/dev/null
 api() { curl -fsS --max-time 45 -b "$scratch/session" -H 'Content-Type: application/json' "$@"; }
 http_status() {
   curl -sS --max-time 10 -b "$scratch/session" -H 'Content-Type: application/json' \
@@ -168,10 +171,67 @@ assert_exit client-a home.by "$by_ip"
 printf 'Default exit follows the assigned group\n'
 dc exec -T wg-easy ip link del wg-by
 wait_policy error
+for sequence in 1 2 3; do
+  name=Draft-$sequence
+  jq --arg name "$name" '.groups += [{name:$name,clients:[],defaultExit:"NL",rules:[]}]' "$scratch/policy.json" >"$scratch/renamed.json"
+  test "$(api -X PUT -d @"$scratch/renamed.json" "$base/api/admin/routing" | jq -er .revision)" = "$revision"
+  for attempt in $(seq 1 30); do
+    if dc exec -T router cat /policy/applied.json |
+      jq -e --arg name "$name" '.policy.groups | any(.name == $name)' >/dev/null; then
+      break
+    fi
+    sleep 0.1
+  done
+  dc exec -T router cat /policy/applied.json |
+    jq -e --arg name "$name" '.policy.groups | any(.name == $name)' >/dev/null
+  api "$base/api/admin/routing" | jq -e '.status.state == "error"' >/dev/null
+done
+printf 'Document-only saves preserve BY outage status\n'
 connect_by_exit
 wait_policy
 assert_exit client-a home.by "$by_ip"
 printf 'The BY exit recovers when its interface is recreated\n'
+
+# Simulate a persistent startup quarantine. Repairing an inactive group has
+# to release it, although the compiled revision does not change.
+quarantine=$(dc exec -T router node -e "console.log(require('node:crypto').createHash('sha256').update('wg-easy oversized routing policy quarantine').digest('hex'))")
+dc exec -T wg-easy nft -f - <<NFT
+destroy table inet wg_easy_access_pending
+table inet wg_easy_access_pending {
+  set blocked4 { type ipv4_addr; flags interval; elements = { 0.0.0.0/0 }; }
+  chain pending_$quarantine { type filter hook prerouting priority mangle - 6; policy accept;
+    iifname "wg0" ip saddr @blocked4 drop
+  }
+}
+NFT
+if dc exec -T client-a curl -fsS --max-time 2 "$fixture_url/" >/dev/null 2>&1; then
+  printf 'The startup guard did not block the affected peer\n' >&2
+  exit 1
+fi
+before_repair=$revision
+apply_policy
+test "$revision" = "$before_repair"
+assert_exit client-a home.by "$by_ip"
+printf 'A document-only repair releases the startup guard after activation\n'
+
+
+# The applied snapshot remains authoritative while the desired file is absent.
+dc exec -T router mv /policy/request.json /policy/request.saved
+dc exec -T wg-easy ip link set wg-by down
+wait_policy error
+dc exec -T wg-easy ip link set wg-by up
+wait_policy
+assert_exit client-a home.by "$by_ip"
+dc stop router
+dc exec -T wg-easy ip link set wg-by down
+dc start router
+wait_policy error
+dc exec -T wg-easy ip link set wg-by up
+wait_policy
+assert_exit client-a home.by "$by_ip"
+dc exec -T router mv /policy/request.saved /policy/request.json
+printf 'BY readiness follows the applied revision with no desired request\n'
+
 mv "$scratch/ranked-policy.json" "$scratch/policy.json"
 apply_policy
 
@@ -380,6 +440,11 @@ dc exec -T router cat /policy/applied.json | jq -e --arg active "$active_revisio
   .revision == $active
 ' >/dev/null
 test "$(dc exec -T client-a curl -fsS --max-time 6 "$fixture_url/")" = "$by_ip"
+dc exec -T router mv /policy/request.json /policy/request.saved
+revision=$active_revision
+wait_policy
+test "$(dc exec -T client-a curl -fsS --max-time 6 "$fixture_url/")" = "$by_ip"
+printf 'Removing the rejected request restores the running revision status\n'
 mv "$scratch/before-rejected-removal.json" "$scratch/policy.json"
 apply_policy
 printf 'A rejected removal preserves the active BY assignment\n'
@@ -395,6 +460,20 @@ dc exec -T router sh -ec 'rmdir /policy/applied.json; mv /policy/applied.saved /
 mv "$scratch/before-commit-failure.json" "$scratch/policy.json"
 apply_policy
 printf 'Failed snapshot commit restores the old capture and exit\n'
+
+# A temporarily missing staging directory must not strand a new revision.
+dc exec -T router mv /run/wg-routing /run/wg-routing.saved
+cp "$scratch/policy.json" "$scratch/before-staging-error.json"
+jq '.groups[0] |= (.defaultExit = "NL" | .rules = [])' \
+  "$scratch/before-staging-error.json" > "$scratch/policy.json"
+apply_policy error
+test "$(dc exec -T client-a curl -fsS --max-time 6 "$fixture_url/")" = "$by_ip"
+dc exec -T router mv /run/wg-routing.saved /run/wg-routing
+wait_policy
+test "$(dc exec -T client-a curl -fsS --max-time 6 "$fixture_url/")" = "$nl_ip"
+mv "$scratch/before-staging-error.json" "$scratch/policy.json"
+apply_policy
+printf 'A missing staging path reports failure and retries the same revision\n'
 
 # A site-to-site peer carries both its own tunnel IP and a delegated LAN prefix.
 api "$base/api/client/$a" >"$scratch/client-a-original.json"

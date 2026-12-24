@@ -3,7 +3,10 @@ import { effectScope, reactive } from 'vue';
 
 import { useRoutingEditor } from '../../app/composables/useRoutingEditor';
 
-import type { RoutingStatus, RoutingWrite } from '#shared/routing/editor';
+import {
+  decodeRoutingDocument,
+  type RoutingWrite,
+} from '#shared/routing/editor';
 
 const applied = { revision: 'runtime-1', state: 'applied' } as const;
 const acknowledged = { policyVersion: 'policy-2', status: applied };
@@ -11,19 +14,17 @@ const acknowledged = { policyVersion: 'policy-2', status: applied };
 function editorFor<T extends object>(draft: T) {
   const scope = effectScope();
   const write = vi
-    .fn<(body: T, headers: Record<string, string>) => Promise<RoutingWrite>>()
+    .fn<(body: T, headers: Record<string, string>) => Promise<unknown>>()
     .mockResolvedValue({
       revision: applied.revision,
       policyVersion: 'policy-2',
     });
   const readStatus = vi
-    .fn<
-      () => Promise<{ policyVersion: string; status: RoutingStatus | null }>
-    >()
+    .fn<() => Promise<unknown>>()
     .mockResolvedValue(acknowledged);
   const editor = scope.run(() =>
     useRoutingEditor(
-      () => draft,
+      () => JSON.parse(JSON.stringify(draft)) as T,
       'policy-1',
       write,
       readStatus,
@@ -105,6 +106,12 @@ it('shows a late acknowledgement without another write', async () => {
   });
   await editor.refreshStatus();
   expect(editor.message.value).toBe('pending');
+  readStatus.mockResolvedValueOnce({
+    ...acknowledged,
+    status: { ...applied, revision: 'previous-runtime' },
+  });
+  await editor.refreshStatus();
+  expect(editor.message.value).toBe('pending');
   readStatus.mockResolvedValueOnce(acknowledged);
   await editor.refreshStatus();
   await editor.save();
@@ -116,21 +123,84 @@ it('shows a late acknowledgement without another write', async () => {
   stop();
 });
 
-it('keeps the editor usable when the write response has no version', async () => {
+it.each([
+  { revision: applied.revision, policyVersion: '' },
+  { revision: applied.revision, policyVersion: 2 },
+  '<html>Sign in</html>',
+  null,
+])(
+  'keeps the draft and conditional retry after an unusable write: %j',
+  async (body) => {
+    const draft = reactive({ groups: ['original'] });
+    const { editor, write, readStatus, stop } = editorFor(draft);
+    write.mockResolvedValueOnce(body);
+    draft.groups.push('draft');
+    await editor.save();
+    expect(editor.dirty.value).toBe(true);
+    expect(editor.canSave.value).toBe(true);
+    expect(editor.message.value).toBe('invalidWrite');
+    expect(readStatus).not.toHaveBeenCalled();
+
+    const retry = editor.save();
+    expect(write).toHaveBeenLastCalledWith(draft, {
+      'X-Routing-Policy-Version': 'policy-1',
+    });
+    await vi.advanceTimersByTimeAsync(500);
+    await retry;
+    expect(editor.message.value).toBe('applied');
+    expect(editor.dirty.value).toBe(false);
+    stop();
+  }
+);
+
+it.each([
+  { ...acknowledged, status: { ...applied, state: 'unknown' } },
+  { ...acknowledged, status: { ...applied, message: 42 } },
+  { ...acknowledged, policyVersion: 2 },
+  '<html>Sign in</html>',
+])(
+  'can recover from an unusable status without writing again: %j',
+  async (body) => {
+    const draft = reactive({ groups: ['original'] });
+    const { editor, write, readStatus, stop } = editorFor(draft);
+    readStatus.mockResolvedValueOnce(body);
+    draft.groups.push('submitted');
+    const save = editor.save();
+    await vi.runAllTimersAsync();
+    await save;
+    expect(editor.message.value).toBe('invalidStatus');
+    expect(readStatus).toHaveBeenCalledTimes(1);
+    expect(editor.canRefresh.value).toBe(true);
+    expect(editor.dirty.value).toBe(false);
+
+    await editor.refreshStatus();
+    expect(editor.message.value).toBe('applied');
+    expect(write).toHaveBeenCalledTimes(1);
+    stop();
+  }
+);
+
+it('keeps the previous accepted revision refreshable when a later write fails', async () => {
   const draft = reactive({ groups: ['original'] });
   const { editor, write, readStatus, stop } = editorFor(draft);
-  write.mockResolvedValueOnce({
-    revision: applied.revision,
-    policyVersion: '',
-  });
-  draft.groups.push('draft');
-  const save = editor.save();
-  await vi.runAllTimersAsync();
-  await save;
-  expect(editor.dirty.value).toBe(true);
+  draft.groups.push('submitted');
+  readStatus.mockResolvedValue({ ...acknowledged, status: null });
+  const firstSave = editor.save();
+  await vi.advanceTimersByTimeAsync(10000);
+  await firstSave;
+
+  draft.groups.push('later edit');
+  write.mockRejectedValueOnce(new Error('Write rejected'));
+  await editor.save();
+  expect(editor.message.value).toBe('Write rejected');
+  expect(editor.canRefresh.value).toBe(true);
+  readStatus.mockResolvedValueOnce(acknowledged);
+  await editor.refreshStatus();
+  expect(editor.canRefresh.value).toBe(false);
   expect(editor.canSave.value).toBe(true);
-  expect(editor.message.value).toBe('failed');
-  expect(readStatus).not.toHaveBeenCalled();
+  expect(editor.dirty.value).toBe(true);
+  expect(draft.groups).toEqual(['original', 'submitted', 'later edit']);
+  expect(write).toHaveBeenCalledTimes(2);
   stop();
 });
 
@@ -184,4 +254,27 @@ it('can check the same save again after a temporary application error', async ()
   expect(editor.message.value).toBe('applied');
   expect(write).toHaveBeenCalledTimes(1);
   stop();
+});
+
+const routingDocument = {
+  available: true,
+  firewallEnabled: false,
+  policy: {
+    groups: [{ name: 'Group', clients: [1], defaultExit: 'NL', rules: [] }],
+  },
+  policyVersion: 'policy-1',
+  clients: [{ id: 1, name: 'Peer', enabled: false }],
+  status: null,
+};
+
+it('loads a routing document created before destination access was added', () => {
+  expect(decodeRoutingDocument(routingDocument)).toEqual(routingDocument);
+});
+
+it.each([
+  { ...routingDocument, policy: { groups: null } },
+  { ...routingDocument, clients: [{ id: '1', name: 'Peer', enabled: true }] },
+  '<html>Sign in</html>',
+])('rejects unusable routing documents at the loader: %j', (body) => {
+  expect(() => decodeRoutingDocument(body)).toThrow();
 });

@@ -236,6 +236,7 @@
       </div>
     </form>
   </main>
+  <p v-else-if="error" role="alert">{{ t('routing.loadFailed') }}</p>
 </template>
 
 <script setup lang="ts">
@@ -247,22 +248,22 @@ import {
 } from '@heroicons/vue/24/outline';
 
 import { $fetch } from '#imports';
-import type {
-  RoutingGroup,
-  RoutingPolicy,
-  RoutingRule,
-} from '#shared/routing/policy';
+import {
+  decodeRoutingDocument,
+  routingStatusSchema,
+} from '#shared/routing/editor';
+import type { RoutingGroup, RoutingRule } from '#shared/routing/policy';
 
 const { t } = useI18n();
-const { data } = await useFetch('/api/admin/routing');
+const { data, error } = await useFetch('/api/admin/routing', {
+  transform: decodeRoutingDocument,
+});
 const routingForm = useTemplateRef<HTMLFormElement>('routingForm');
-const policy = ref<RoutingPolicy>(
-  JSON.parse(JSON.stringify(data.value?.policy ?? { groups: [] }))
-);
+const policy = ref({ groups: copyGroups(data.value?.policy.groups ?? []) });
 const kinds = ['domain', 'suffix', 'mask', 'regex', 'ip', 'any'] as const;
 const { canSave, canRefresh, checking, dirty, message, refreshStatus, save } =
   useRoutingEditor(
-    () => ({ groups: policy.value.groups }),
+    () => ({ groups: copyGroups(policy.value.groups) }),
     data.value?.policyVersion,
     (body, headers) =>
       $fetch('/api/admin/routing', { method: 'PUT', body, headers, retry: 0 }),
@@ -270,13 +271,13 @@ const { canSave, canRefresh, checking, dirty, message, refreshStatus, save } =
     (key) => t('routing.' + key)
   );
 const statusMessage = computed(() => {
-  const status = data.value?.status;
-  return (
-    message.value ||
-    (!dirty.value && status?.state === 'error'
-      ? (status.message ?? t('routing.failed'))
-      : '')
-  );
+  if (message.value || dirty.value) return message.value;
+  const result = routingStatusSchema.nullable().safeParse(data.value?.status);
+  if (!result.success) return t('routing.invalidStatus');
+  const status = result.data;
+  return status?.state === 'error'
+    ? (status.message ?? t('routing.failed'))
+    : '';
 });
 const keys = new WeakMap<RoutingGroup | RoutingRule, number>();
 let nextKey = 0;
@@ -286,6 +287,14 @@ const drag = shallowRef<{ group: RoutingGroup; rule: RoutingRule } | null>(
 const dropTarget = shallowRef<{ rule: RoutingRule; after: boolean } | null>(
   null
 );
+
+function copyGroups(groups: RoutingGroup[]): RoutingGroup[] {
+  return groups.map((group) => ({
+    ...group,
+    clients: [...group.clients],
+    rules: group.rules.map((rule) => ({ ...rule })),
+  }));
+}
 
 function itemKey(item: RoutingGroup | RoutingRule) {
   let key = keys.get(item);

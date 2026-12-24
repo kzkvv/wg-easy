@@ -271,6 +271,13 @@ export function routingRevision(
   return createHash('sha256').update(JSON.stringify(input)).digest('hex');
 }
 
+// A repair may change only the stored document, leaving the runtime hash intact.
+export function recoveryBarrierRevision(request: RoutingRequest) {
+  return createHash('sha256')
+    .update(JSON.stringify([request.revision, request.policy]))
+    .digest('hex');
+}
+
 export function usesByExit({ groups }: RoutingRequest) {
   return groups.some(
     ({ defaultExit, rules }) =>

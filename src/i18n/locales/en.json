@@ -367,6 +367,9 @@
     "unsaved": "Unsaved changes",
     "refreshStatus": "Refresh status",
     "pending": "Rules saved. The routing service has yet to acknowledge them.",
+    "loadFailed": "Could not load routing settings. Reopen this page to retry.",
+    "invalidStatus": "Could not read the routing status.",
+    "invalidWrite": "Could not confirm the save. Your edits are still here.",
     "failed": "Could not apply routing rules.",
     "kinds": {
       "domain": "Domain",
